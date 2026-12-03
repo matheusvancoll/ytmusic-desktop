@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Status {
@@ -71,7 +71,8 @@ impl Player {
             .name("audio".into())
             .spawn(move || worker(rx, worker_tx, worker_state, worker_ctx))
             .expect("thread de audio");
-        std::thread::spawn(trim_cache);
+        let limite = load_cache_limit_mb();
+        std::thread::spawn(move || trim_cache(limite));
         Player { tx, state, ctx }
     }
 
@@ -407,18 +408,20 @@ fn js_runtime_arg() -> Option<String> {
 
 fn ensure_downloaded(id: &str) -> Result<PathBuf, String> {
     if let Some(p) = cached_file(id) {
+        touch(&p);
         return Ok(p);
     }
     let lock = locks().lock().unwrap().entry(id.to_string()).or_default().clone();
     let _guard = lock.lock().unwrap();
     if let Some(p) = cached_file(id) {
+        touch(&p);
         return Ok(p); // outro thread terminou enquanto esperavamos
     }
 
     let ytdlp = find_ytdlp().ok_or("yt-dlp nao encontrado. Instale com: winget install yt-dlp.yt-dlp")?;
     let mut cmd = Command::new(ytdlp);
     cmd.args(["-f", "bestaudio[ext=m4a]/140"])
-        .args(["--no-playlist", "--no-warnings", "--no-progress", "--no-part", "-q"])
+        .args(["--no-playlist", "--no-warnings", "--no-progress", "--no-part", "--no-mtime", "-q"])
         .arg("-o")
         .arg(util::cache_dir().join("%(id)s.%(ext)s"));
     // Versoes recentes do yt-dlp precisam de um runtime JS para o YouTube.
@@ -433,7 +436,16 @@ fn ensure_downloaded(id: &str) -> Result<PathBuf, String> {
         let last = err.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("erro desconhecido");
         return Err(format!("yt-dlp: {}", last.trim()));
     }
-    cached_file(id).ok_or_else(|| "o yt-dlp nao gerou arquivo de audio".to_string())
+    let path = cached_file(id).ok_or_else(|| "o yt-dlp nao gerou arquivo de audio".to_string())?;
+    trim_cache(load_cache_limit_mb()); // o limite vale tambem durante o uso, nao so ao abrir
+    Ok(path)
+}
+
+/// Marca o arquivo como usado agora: a limpeza apaga primeiro o que nao toca ha mais tempo.
+fn touch(path: &Path) {
+    if let Ok(file) = std::fs::File::options().write(true).open(path) {
+        let _ = file.set_modified(SystemTime::now());
+    }
 }
 
 #[cfg(windows)]
@@ -445,22 +457,61 @@ fn hide_console(cmd: &mut Command) {
 #[cfg(not(windows))]
 fn hide_console(_: &mut Command) {}
 
-/// Mantem so as 80 faixas mais recentes no cache (~4 MB cada).
-fn trim_cache() {
-    let Ok(rd) = std::fs::read_dir(util::cache_dir()) else { return };
+/// Mantem o cache dentro do limite, apagando o que foi usado ha mais tempo.
+pub fn trim_cache(limite_mb: u64) {
+    trim_dir(&util::cache_dir(), clamp_cache_limit(limite_mb) * 1024 * 1024);
+}
+
+/// Os `CACHE_KEEP` arquivos usados por ultimo (faixa atual e proxima) nunca sao
+/// apagados, mesmo que sozinhos excedam o limite.
+fn trim_dir(dir: &Path, limite: u64) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
     let mut files: Vec<_> = rd
         .flatten()
-        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .filter_map(|e| {
+            let m = e.metadata().ok()?;
+            Some((m.modified().ok()?, m.len(), e.path()))
+        })
         .collect();
-    files.sort_by(|a, b| b.0.cmp(&a.0));
-    for (_, path) in files.into_iter().skip(80) {
-        let _ = std::fs::remove_file(path);
+    files.sort_by(|a, b| b.0.cmp(&a.0)); // mais recentes primeiro
+    let mut total = 0u64;
+    for (i, (_, size, path)) in files.into_iter().enumerate() {
+        if i >= CACHE_KEEP && total.saturating_add(size) > limite {
+            let _ = std::fs::remove_file(path);
+        } else {
+            total = total.saturating_add(size);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cache_limit_is_clamped() {
+        assert_eq!(clamp_cache_limit(1), CACHE_MIN_MB);
+        assert_eq!(clamp_cache_limit(320), 320);
+        assert_eq!(clamp_cache_limit(9999), CACHE_MAX_MB);
+    }
+
+    #[test]
+    fn trim_removes_least_recently_used_and_keeps_current_and_next() {
+        let dir = std::env::temp_dir().join(format!("ytmusic-trim-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, age) in [("a", 0), ("b", 10), ("c", 20), ("d", 30)] {
+            let path = dir.join(name);
+            std::fs::write(&path, [0u8; 100]).unwrap();
+            let file = std::fs::File::options().write(true).open(&path).unwrap();
+            file.set_modified(SystemTime::now() - Duration::from_secs(age)).unwrap();
+        }
+        let left = || ["a", "b", "c", "d"].into_iter().filter(|n| dir.join(n).exists()).collect::<Vec<_>>();
+        trim_dir(&dir, 300);
+        assert_eq!(left(), ["a", "b", "c"]);
+        trim_dir(&dir, 1); // limite menor que um arquivo: ficam os dois mais recentes
+        assert_eq!(left(), ["a", "b"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// Baixa uma faixa de verdade e confere que o rodio decodifica e busca.
     /// Rode com `cargo test download_and_decode -- --ignored --nocapture`.
@@ -563,6 +614,27 @@ mod tests {
         assert!(p2 > Duration::from_secs(119) && p2 < Duration::from_secs(123), "seek falhou: {p2:?}");
         assert!(!player.empty());
     }
+}
+
+pub(crate) const CACHE_PADRAO_MB: u64 = 128;
+pub(crate) const CACHE_MIN_MB: u64 = 32;
+pub(crate) const CACHE_MAX_MB: u64 = 4096;
+const CACHE_KEEP: usize = 2;
+
+fn clamp_cache_limit(v: u64) -> u64 {
+    v.clamp(CACHE_MIN_MB, CACHE_MAX_MB)
+}
+
+pub fn load_cache_limit_mb() -> u64 {
+    std::fs::read_to_string(util::data_dir().join("cache_limit"))
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .map(clamp_cache_limit)
+        .unwrap_or(CACHE_PADRAO_MB)
+}
+
+pub fn save_cache_limit_mb(v: u64) {
+    let _ = std::fs::write(util::data_dir().join("cache_limit"), clamp_cache_limit(v).to_string());
 }
 
 fn volume_file() -> PathBuf {

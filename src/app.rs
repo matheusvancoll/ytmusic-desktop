@@ -131,6 +131,7 @@ pub struct App {
     cookie_input: String,
     account_name: Option<String>,
     ytdlp_ok: bool,
+    cache_mb: u64,
     #[cfg(windows)]
     taskbar: Option<crate::taskbar::Taskbar>,
 }
@@ -233,6 +234,7 @@ impl App {
             cookie_input: String::new(),
             account_name: None,
             ytdlp_ok: find_ytdlp().is_some(),
+            cache_mb: crate::player::load_cache_limit_mb(),
             #[cfg(windows)]
             taskbar: init_taskbar(cc),
         };
@@ -693,18 +695,11 @@ impl App {
         if resp.hovered() || self.show_settings {
             ui.painter().circle_stroke(c, 17.0, Stroke::new(2.0, Color32::from_white_alpha(90)));
         }
-        let initial = self.account_name.as_deref().and_then(|n| n.chars().next()).map(|ch| ch.to_uppercase().to_string());
-        match (logged, initial) {
-            (true, Some(i)) => {
-                ui.painter().text(c, Align2::CENTER_CENTER, i, FontId::proportional(16.0), Color32::WHITE);
-            }
-            _ => {
-                // Silhueta de pessoa.
-                let p = ui.painter().with_clip_rect(rect);
-                p.circle_filled(pos2(c.x, c.y - 4.0), 5.0, Color32::from_gray(200));
-                p.circle_filled(pos2(c.x, c.y + 12.0), 9.0, Color32::from_gray(200));
-            }
-        }
+        // Disco branco com a silhueta recortada na cor do fundo ( mesma forma do SVG ).
+        let fundo = if logged { AVATAR } else { Color32::from_gray(70) };
+        ui.painter().circle_filled(c, 11.0, Color32::WHITE);
+        ui.painter().circle_filled(pos2(c.x, c.y - 1.7), 4.0, fundo);
+        ui.painter().circle_filled(pos2(c.x, c.y + 9.5), 6.8, fundo);
         if resp.on_hover_text("Conta e ajustes").clicked() {
             self.show_settings = !self.show_settings;
         }

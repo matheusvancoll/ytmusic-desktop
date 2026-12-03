@@ -104,7 +104,10 @@ impl App {
             ui.collapsing("Importar cookie manualmente", |ui| {
                 ui.label(RichText::new("Cole o cabeçalho Cookie de music.youtube.com (DevTools > Rede).").color(DIM).small());
                 ui.add_space(4.0);
-                ui.add(egui::TextEdit::multiline(&mut self.cookie_input).desired_rows(3).desired_width(f32::INFINITY));
+                // Altura limitada: um cookie longo rola dentro do campo e nao empurra o botao.
+                egui::ScrollArea::vertical().id_salt("cookie").max_height(80.0).show(ui, |ui| {
+                    ui.add(egui::TextEdit::multiline(&mut self.cookie_input).desired_rows(3).desired_width(f32::INFINITY));
+                });
                 ui.add_space(4.0);
                 if ui.button("Importar").clicked() {
                     match Auth::from_cookie_header(&self.cookie_input) {
@@ -213,6 +216,25 @@ impl App {
     }
 
     fn general_page(&mut self, ui: &mut egui::Ui) {
+        section_title(ui, "Armazenamento");
+        card(ui, |ui| {
+            row(ui, "Limite do cache", Some("Quanto menor, menos disco o app ocupa"), |ui| {
+                use crate::player::{CACHE_MAX_MB, CACHE_MIN_MB};
+                let r = ui.add(
+                    egui::DragValue::new(&mut self.cache_mb)
+                        .range(CACHE_MIN_MB..=CACHE_MAX_MB)
+                        .update_while_editing(false)
+                        .suffix(" MB"),
+                );
+                // So aplica o valor final: limpar durante o arraste apagaria arquivos a toa.
+                if r.drag_stopped() || (r.changed() && !r.dragged()) {
+                    crate::player::save_cache_limit_mb(self.cache_mb);
+                    let limite = self.cache_mb;
+                    std::thread::spawn(move || crate::player::trim_cache(limite));
+                }
+            });
+        });
+
         section_title(ui, "Componentes");
         card(ui, |ui| {
             let desc = if self.ytdlp_ok { "Baixa o áudio das músicas" } else { "Instale com: winget install yt-dlp.yt-dlp" };

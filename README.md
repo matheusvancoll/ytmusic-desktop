@@ -159,7 +159,8 @@ Tudo em `%LOCALAPPDATA%\ytmusic\`:
 | `auth.bin` | cookies da sessão, protegidos pelo DPAPI |
 | `volume` | último volume usado |
 | `automix` | automix ligado/desligado e a duração da mescla (sem o arquivo, fica desligado) |
-| `cache\` | áudios das últimas 80 faixas (cerca de 4 MB cada), limpo automaticamente |
+| `cache\` | áudios baixados (cerca de 4 MB por faixa), limpo automaticamente para caber no limite de **Configurações → Geral** (padrão: 128 MB) |
+| `cache_limit` | limite de tamanho do cache, em MB |
 
 Para remover tudo, apague essa pasta.
 

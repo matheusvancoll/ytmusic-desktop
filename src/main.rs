@@ -2,6 +2,7 @@
 
 mod app;
 mod auth;
+mod library;
 mod player;
 mod taskbar;
 mod updater;

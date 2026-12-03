@@ -2,16 +2,25 @@
 //! menu lateral, listas/grades e barra do player com progresso fino.
 
 use crate::auth::Auth;
+use crate::library::{LOCAL_PREFIX, Library};
 use crate::player::{Player, Status, find_ytdlp};
 use crate::updater;
-use crate::util::fmt_time;
-use crate::ytm::{Client, Playlist, Track, thumb_url};
+use crate::util::{fmt_time, shuffle_in_place};
+use crate::ytm::{Client, HomeItem, Playlist, Shelf, Track, thumb_url};
 use eframe::egui::{self, Align, Align2, Color32, FontId, Layout, Margin, Pos2, Rect, RichText, Sense, Stroke, Vec2, pos2, vec2};
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
 
+mod cover;
+mod create;
+mod home;
+mod menu;
+mod playlists;
 mod settings;
+mod sidebar;
 mod update;
+mod widgets;
 
 const BG: Color32 = Color32::from_rgb(0x03, 0x03, 0x03);
 const PANEL: Color32 = Color32::from_rgb(0x21, 0x21, 0x21);
@@ -28,17 +37,29 @@ const WIDE_AT: f32 = 720.0;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Tab {
+    Home,
     Search,
     Liked,
     Playlists,
 }
 
 enum Msg {
+    /// Resposta de um pedido feito pela sessao N; descartada se a conta mudou desde entao.
+    FromSession(u64, Box<Msg>),
     Search(Result<Vec<Track>, String>),
     Liked(Result<Vec<Track>, String>),
     Playlists(Result<Vec<Playlist>, String>),
     PlaylistTracks(Playlist, Result<Vec<Track>, String>),
+    /// Faixas pedidas pelo botao de tocar da lista lateral (browse_id da playlist).
+    PlayPlaylist(String, Result<Vec<Track>, String>),
     Mix(String, Result<Vec<Track>, String>),
+    Home(Result<Vec<Shelf>, String>),
+    /// Resultado de curtir/descurtir: id da faixa, o que se pediu (true = curtir).
+    LikeDone(String, bool, Result<(), String>),
+    /// Faixa adicionada a uma playlist da conta (nome da playlist).
+    Added(String, Result<(), String>),
+    /// Playlist criada na conta (nome pedido, id novo).
+    Created(String, Result<String, String>),
     Account(Option<String>),
     Login(Result<Auth, String>),
     /// Resultado de "Verificar atualizacoes" (None = ja esta na versao mais recente).
@@ -49,6 +70,8 @@ enum Msg {
 
 pub struct App {
     client: Client,
+    /// Muda a cada conectar/desconectar.
+    session: u64,
     player: Player,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
@@ -60,7 +83,30 @@ pub struct App {
     liked: Option<Vec<Track>>,
     playlists: Option<Vec<Playlist>>,
     open_playlist: Option<(Playlist, Vec<Track>)>,
+    /// browse_id das playlists pedidas a API e ainda esperadas (para abrir / para tocar).
+    /// Respostas de um pedido que o usuario ja deixou para tras sao ignoradas.
+    opening: Option<String>,
+    play_wanted: Option<String>,
     loading: bool,
+
+    /// Pagina inicial (None = ainda nao carregou) e a rolagem de cada prateleira.
+    home: Option<Vec<Shelf>>,
+    home_pending: bool,
+    liked_pending: bool,
+    playlists_pending: bool,
+    /// A ultima tentativa falhou: so pede de novo quando o usuario agir (sem repetir a cada quadro).
+    liked_failed: bool,
+    playlists_failed: bool,
+    shelf_offsets: HashMap<usize, f32>,
+    /// Ids das faixas curtidas na conta (para o coracao). Vazio sem login.
+    liked_ids: HashSet<String>,
+    /// Playlists locais (arquivo em %LOCALAPPDATA%\ytmusic\playlists.json).
+    library: Library,
+    dialog: Option<playlists::Dialog>,
+    /// Aviso curto e neutro (texto, instante em que some).
+    info: Option<(String, f64)>,
+    /// Pede para recarregar a aba atual e as curtidas no proximo quadro.
+    need_reload: bool,
 
     queue: Vec<Track>,
     qi: usize,
@@ -139,19 +185,35 @@ impl App {
         let (tx, rx) = channel();
         let client = Client::new(Auth::load());
         let (automix, automix_secs) = crate::player::load_automix();
+        let (library, library_warning) = Library::load();
         let mut app = App {
             player: Player::new(cc.egui_ctx.clone()),
             client,
+            session: 0,
             tx,
             rx,
-            tab: Tab::Search,
+            tab: Tab::Home,
             query: String::new(),
             last_query: String::new(),
             results: Vec::new(),
             liked: None,
             playlists: None,
             open_playlist: None,
+            opening: None,
+            play_wanted: None,
             loading: false,
+            home: None,
+            home_pending: false,
+            liked_pending: false,
+            playlists_pending: false,
+            liked_failed: false,
+            playlists_failed: false,
+            shelf_offsets: HashMap::new(),
+            liked_ids: HashSet::new(),
+            library,
+            dialog: None,
+            info: None,
+            need_reload: true,
             queue: Vec::new(),
             qi: 0,
             mix_pending: false,
@@ -164,7 +226,7 @@ impl App {
             repeat: Repeat::Off,
             shuffle: false,
             volume_before_mute: 0.5,
-            notice: None,
+            notice: library_warning,
             show_settings: false,
             settings_page: settings::Page::Account,
             update_state: update::UpdateState::Idle,
@@ -225,9 +287,9 @@ impl App {
     // ------------------------------------------------------------ background
 
     fn spawn(&self, ctx: &egui::Context, job: impl FnOnce(Client) -> Msg + Send + 'static) {
-        let (client, tx, ctx) = (self.client.clone(), self.tx.clone(), ctx.clone());
+        let (client, tx, ctx, session) = (self.client.clone(), self.tx.clone(), ctx.clone(), self.session);
         std::thread::spawn(move || {
-            let _ = tx.send(job(client));
+            let _ = tx.send(Msg::FromSession(session, Box::new(job(client))));
             ctx.request_repaint();
         });
     }
@@ -235,9 +297,9 @@ impl App {
     fn refresh_account(&mut self) {
         self.account_name = None;
         if self.client.is_logged_in() {
-            let (client, tx) = (self.client.clone(), self.tx.clone());
+            let (client, tx, session) = (self.client.clone(), self.tx.clone(), self.session);
             std::thread::spawn(move || {
-                let _ = tx.send(Msg::Account(client.account_name()));
+                let _ = tx.send(Msg::FromSession(session, Box::new(Msg::Account(client.account_name()))));
             });
         }
     }
@@ -249,6 +311,7 @@ impl App {
         }
         self.tab = Tab::Search;
         self.open_playlist = None;
+        self.opening = None;
         self.loading = true;
         self.notice = None;
         self.last_query = q.clone();
@@ -266,15 +329,35 @@ impl App {
 
     fn apply_auth(&mut self, auth: Option<Auth>) {
         self.client = Client::new(auth);
+        // Respostas pedidas com a conta anterior passam a ser ignoradas.
+        self.session += 1;
+        self.loading = false;
+        self.mix_pending = false;
+        self.liked_failed = false;
+        self.playlists_failed = false;
         self.liked = None;
+        self.liked_ids.clear();
         self.playlists = None;
         self.open_playlist = None;
+        self.opening = None;
+        self.play_wanted = None;
+        self.home = None;
+        self.home_pending = false;
+        self.liked_pending = false;
+        self.playlists_pending = false;
+        self.need_reload = true;
         self.refresh_account();
     }
 
     fn drain_messages(&mut self, ctx: &egui::Context) {
         while let Ok(msg) = self.rx.try_recv() {
+            let msg = match msg {
+                Msg::FromSession(session, inner) if session == self.session => *inner,
+                Msg::FromSession(..) => continue,
+                other => other,
+            };
             match msg {
+                Msg::FromSession(..) => {}
                 Msg::Search(r) => {
                     self.loading = false;
                     match r {
@@ -285,31 +368,96 @@ impl App {
                 }
                 Msg::Liked(r) => {
                     self.loading = false;
+                    self.liked_pending = false;
                     match r {
-                        Ok(t) => self.liked = Some(t),
+                        Ok(t) => {
+                            self.liked_ids = t.iter().map(|t| t.video_id.clone()).collect();
+                            self.liked = Some(t);
+                        }
                         Err(e) => {
-                            self.liked = Some(Vec::new());
+                            self.liked_failed = true;
                             self.notice = Some(e);
                         }
                     }
                 }
                 Msg::Playlists(r) => {
                     self.loading = false;
+                    self.playlists_pending = false;
                     match r {
                         Ok(p) => self.playlists = Some(p),
                         Err(e) => {
-                            self.playlists = Some(Vec::new());
+                            self.playlists_failed = true;
                             self.notice = Some(e);
                         }
                     }
                 }
                 Msg::PlaylistTracks(p, r) => {
                     self.loading = false;
+                    if self.opening.as_deref() != Some(p.browse_id.as_str()) {
+                        continue;
+                    }
+                    self.opening = None;
                     match r {
-                        Ok(t) => self.open_playlist = Some((p, t)),
+                        Ok(mut t) => {
+                            // Faixas de album vem sem capa propria: usa a do album.
+                            for track in t.iter_mut().filter(|t| t.thumb.is_empty()) {
+                                track.thumb = p.thumb.clone();
+                            }
+                            self.open_playlist = Some((p, t));
+                        }
                         Err(e) => self.notice = Some(e),
                     }
                 }
+                Msg::PlayPlaylist(id, r) => {
+                    self.loading = false;
+                    if self.play_wanted.as_deref() != Some(id.as_str()) {
+                        continue;
+                    }
+                    self.play_wanted = None;
+                    match r {
+                        Ok(t) if t.is_empty() => self.set_info(ctx, "Essa playlist ainda está vazia."),
+                        Ok(t) => self.play_from(&t, 0, false, ctx),
+                        Err(e) => self.notice = Some(e),
+                    }
+                }
+                Msg::Home(r) => {
+                    self.loading = false;
+                    self.home_pending = false;
+                    self.shelf_offsets.clear();
+                    match r {
+                        Ok(shelves) => self.home = Some(shelves),
+                        Err(e) => {
+                            self.home = Some(Vec::new());
+                            self.notice = Some(e);
+                        }
+                    }
+                }
+                Msg::LikeDone(id, wanted, r) => match r {
+                    Ok(()) => self.set_info(ctx, if wanted { "Adicionada às músicas que você curtiu." } else { "Removida das curtidas." }),
+                    Err(e) => {
+                        // Desfaz a mudanca otimista; a lista de curtidas volta do servidor.
+                        if wanted {
+                            self.liked_ids.remove(&id);
+                        } else {
+                            self.liked_ids.insert(id);
+                        }
+                        self.liked = None;
+                        self.ensure_liked(ctx);
+                        self.notice = Some(e);
+                    }
+                },
+                Msg::Added(name, r) => match r {
+                    Ok(()) => self.set_info(ctx, &format!("Adicionada a “{name}”.")),
+                    Err(e) => self.notice = Some(e),
+                },
+                Msg::Created(name, r) => match r {
+                    Ok(_) => {
+                        self.playlists = None;
+                        self.ensure_playlists(ctx);
+                        self.set_info(ctx, &format!("Playlist “{name}” criada na sua conta."));
+                    }
+                    Err(e) => self.notice = Some(e),
+                },
                 Msg::Mix(for_id, r) => {
                     self.mix_pending = false;
                     let still_current = self.queue.get(self.qi).is_some_and(|t| t.video_id == for_id);
@@ -339,13 +487,13 @@ impl App {
                 Msg::UpdateDownloaded(result) => self.update_downloaded(result),
             }
         }
-        let _ = ctx;
     }
 
     // ----------------------------------------------------------------- queue
 
     fn play_from(&mut self, list: &[Track], index: usize, with_mix: bool, ctx: &egui::Context) {
         let Some(track) = list.get(index).cloned() else { return };
+        self.play_wanted = None;
         self.consecutive_errors = 0;
         if with_mix {
             self.queue = vec![track.clone()];
@@ -393,6 +541,15 @@ impl App {
         });
     }
 
+    /// Troca a fila pelo mix infinito da faixa atual, sem reiniciar o que esta tocando.
+    fn mix_from_current(&mut self, ctx: &egui::Context) {
+        if let Some(current) = self.player.snapshot().current {
+            self.queue = vec![current];
+            self.qi = 0;
+            self.request_mix(ctx);
+        }
+    }
+
     fn next(&mut self, ctx: &egui::Context) {
         if self.qi + 1 < self.queue.len() {
             self.qi += 1;
@@ -421,24 +578,57 @@ impl App {
     fn switch_tab(&mut self, tab: Tab, ctx: &egui::Context) {
         self.tab = tab;
         self.open_playlist = None;
+        self.opening = None;
+        self.liked_failed = false;
+        self.playlists_failed = false;
         self.load_tab(ctx);
     }
 
     fn load_tab(&mut self, ctx: &egui::Context) {
-        if !self.client.is_logged_in() {
-            return;
-        }
         match self.tab {
-            Tab::Liked if self.liked.is_none() && !self.loading => {
-                self.loading = true;
-                self.spawn(ctx, |c| Msg::Liked(c.liked()));
-            }
-            Tab::Playlists if self.playlists.is_none() && !self.loading => {
-                self.loading = true;
-                self.spawn(ctx, |c| Msg::Playlists(c.library_playlists()));
-            }
-            _ => {}
+            Tab::Home => self.ensure_home(ctx),
+            Tab::Liked => self.ensure_liked(ctx),
+            Tab::Playlists => self.ensure_playlists(ctx),
+            Tab::Search => {}
         }
+    }
+
+    fn ensure_home(&mut self, ctx: &egui::Context) {
+        if self.home.is_none() && !self.home_pending {
+            self.home_pending = true;
+            self.loading = true;
+            self.spawn(ctx, |c| Msg::Home(c.home_feed()));
+        }
+    }
+
+    /// Carrega as curtidas da conta (tambem alimenta o coracao das faixas). Sem login, nao faz nada.
+    fn ensure_liked(&mut self, ctx: &egui::Context) {
+        if self.client.is_logged_in() && self.liked.is_none() && !self.liked_pending && !self.liked_failed {
+            self.liked_pending = true;
+            self.loading = true;
+            self.spawn(ctx, |c| Msg::Liked(c.liked()));
+        }
+    }
+
+    fn ensure_playlists(&mut self, ctx: &egui::Context) {
+        if self.client.is_logged_in() && self.playlists.is_none() && !self.playlists_pending && !self.playlists_failed {
+            self.playlists_pending = true;
+            self.loading = true;
+            self.spawn(ctx, |c| Msg::Playlists(c.library_playlists()));
+        }
+    }
+
+    /// Pede de novo o que falhou da conta (curtidas e playlists).
+    fn retry_account(&mut self, ctx: &egui::Context) {
+        self.liked_failed = false;
+        self.playlists_failed = false;
+        self.ensure_liked(ctx);
+        self.ensure_playlists(ctx);
+    }
+
+    fn set_info(&mut self, ctx: &egui::Context, text: &str) {
+        self.info = Some((text.to_string(), ctx.input(|i| i.time) + 4.0));
+        ctx.request_repaint_after(Duration::from_millis(4100));
     }
 
     // ---------------------------------------------------------------- widgets
@@ -520,39 +710,33 @@ impl App {
         }
     }
 
-    fn sidebar(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(6.0);
-        for (tab, label) in NAV {
-            let icon = match tab {
-                Tab::Search => NavIcon::Search,
-                Tab::Liked => NavIcon::Heart,
-                Tab::Playlists => NavIcon::List,
-            };
-            if nav_item(ui, label, icon, self.tab == tab) {
-                self.switch_tab(tab, &ui.ctx().clone());
-            }
-        }
-    }
-
     fn track_list(&mut self, ui: &mut egui::Ui, tracks: &[Track], with_mix: bool) {
         let st = self.player.snapshot();
         let current = st.current.map(|t| t.video_id);
         let playing = st.status == Status::Playing;
         let show_album = ui.available_width() >= 560.0;
-        let mut clicked = None;
+        let removable = self.open_playlist.as_ref().is_some_and(|(p, _)| p.browse_id.starts_with(LOCAL_PREFIX));
+        let menu = RowMenu { liked_ids: &self.liked_ids, removable };
+        let mut acted = None;
         ui.spacing_mut().item_spacing.y = 0.0;
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, ROW_H, tracks.len(), |ui, range| {
+        // Cada lista guarda a propria rolagem (trocar de playlist pela lateral volta ao topo dela).
+        let salt = self.open_playlist.as_ref().map_or("", |(p, _)| p.browse_id.as_str()).to_string();
+        egui::ScrollArea::vertical().id_salt(("tracks", salt)).auto_shrink([false, false]).show_rows(ui, ROW_H, tracks.len(), |ui, range| {
             for i in range {
                 let t = &tracks[i];
                 let is_current = current.as_deref() == Some(t.video_id.as_str());
-                if track_row(ui, t, is_current, playing, show_album) {
-                    clicked = Some(i);
+                if let Some(action) = track_row(ui, t, is_current, playing, show_album, &menu) {
+                    acted = Some((i, action));
                 }
             }
         });
-        if let Some(i) = clicked {
-            let ctx = ui.ctx().clone();
-            self.play_from(tracks, i, with_mix, &ctx);
+        let Some((i, action)) = acted else { return };
+        let ctx = ui.ctx().clone();
+        match action {
+            RowAction::Play => self.play_from(tracks, i, with_mix, &ctx),
+            RowAction::ToggleLike => self.toggle_like(&tracks[i], &ctx),
+            RowAction::AddToPlaylist => self.open_add_to(tracks[i].clone(), &ctx),
+            RowAction::RemoveFromPlaylist => self.remove_from_open_local(&tracks[i].video_id),
         }
     }
 
@@ -587,14 +771,35 @@ impl App {
             }
         });
         if let Some(p) = open {
-            self.loading = true;
-            let id = p.browse_id.clone();
-            self.spawn(&ui.ctx().clone(), move |c| Msg::PlaylistTracks(p, c.playlist(&id)));
+            self.open_item(&ui.ctx().clone(), p);
         }
     }
 
+    /// Abre uma playlist: a local direto do arquivo, as da conta (e albuns) pela API.
+    fn open_item(&mut self, ctx: &egui::Context, p: Playlist) {
+        if let Some(id) = p.browse_id.strip_prefix(LOCAL_PREFIX) {
+            self.open_local(id);
+            return;
+        }
+        self.loading = true;
+        let id = p.browse_id.clone();
+        self.opening = Some(id.clone());
+        self.spawn(ctx, move |c| Msg::PlaylistTracks(p, c.playlist(&id)));
+    }
+
     fn content(&mut self, ui: &mut egui::Ui, wide: bool) {
+        // Uma playlist aberta (da home, da aba Playlists...) cobre a aba atual.
+        if let Some((p, tracks)) = self.open_playlist.clone() {
+            self.playlist_header(ui, &p, &tracks, wide);
+            if tracks.is_empty() {
+                empty_state(ui, "Playlist vazia", "Use o menu ⋯ ao lado de uma música e escolha “Salvar na playlist”.");
+            } else {
+                self.track_list(ui, &tracks, false);
+            }
+            return;
+        }
         match self.tab {
+            Tab::Home => self.home_view(ui, wide),
             Tab::Search => {
                 if self.results.is_empty() && !self.loading {
                     empty_state(ui, "Busque suas músicas favoritas", "Digite o nome de uma música ou artista e aperte Enter.");
@@ -618,27 +823,18 @@ impl App {
                         }
                         self.track_list(ui, &list, false);
                     }
+                    None if self.liked_failed => {
+                        empty_state(ui, "Não foi possível carregar as curtidas", "Confira a conexão e tente de novo.");
+                        ui.vertical_centered(|ui| {
+                            if pill_button(ui, "Tentar de novo", true).clicked() {
+                                self.retry_account(&ui.ctx().clone());
+                            }
+                        });
+                    }
                     None => empty_state(ui, "Carregando...", ""),
                 }
             }
-            Tab::Playlists => {
-                if !self.client.is_logged_in() {
-                    return self.needs_login(ui);
-                }
-                if let Some((p, tracks)) = self.open_playlist.clone() {
-                    self.playlist_header(ui, &p, &tracks, wide);
-                    self.track_list(ui, &tracks, false);
-                } else {
-                    match self.playlists.clone() {
-                        Some(list) if list.is_empty() => empty_state(ui, "Nenhuma playlist", "Suas playlists da biblioteca aparecem aqui."),
-                        Some(list) => {
-                            page_header(ui, "Playlists", &format!("{} na sua biblioteca", list.len()), wide, false);
-                            self.playlist_grid(ui, &list);
-                        }
-                        None => empty_state(ui, "Carregando...", ""),
-                    }
-                }
-            }
+            Tab::Playlists => self.playlists_tab(ui, wide),
         }
     }
 
@@ -646,6 +842,7 @@ impl App {
         ui.add_space(10.0);
         if chip(ui, "‹ Voltar", false) {
             self.open_playlist = None;
+            self.opening = None; // uma playlist ainda carregando nao deve reaparecer
             return;
         }
         ui.add_space(10.0);
@@ -657,10 +854,32 @@ impl App {
             ui.vertical(|ui| {
                 ui.add_space(if wide { 8.0 } else { 0.0 });
                 ui.add(egui::Label::new(RichText::new(&p.title).size(if wide { 30.0 } else { 20.0 }).strong()).truncate());
-                let sub = if p.subtitle.is_empty() { format!("{} músicas", tracks.len()) } else { format!("{} • {} músicas", p.subtitle, tracks.len()) };
+                // O subtitulo das locais (e o de algumas da conta) ja traz a contagem.
+                let count = format!("{} {}", tracks.len(), if tracks.len() == 1 { "música" } else { "músicas" });
+                let sub = if p.subtitle.is_empty() {
+                    count
+                } else if p.subtitle.contains("músic") {
+                    p.subtitle.clone()
+                } else {
+                    format!("{} • {count}", p.subtitle)
+                };
                 ui.add(egui::Label::new(RichText::new(sub).color(DIM)).truncate());
+                let local = p.browse_id.strip_prefix(LOCAL_PREFIX).and_then(|id| self.library.get(id));
+                if let Some(local) = local.filter(|l| !l.description.is_empty()) {
+                    ui.add(egui::Label::new(RichText::new(&local.description).color(Color32::from_gray(200))).truncate());
+                }
                 ui.add_space(10.0);
-                play = pill_button(ui, "▶  Reproduzir", true).clicked();
+                ui.horizontal(|ui| {
+                    play =pill_button(ui, "▶  Reproduzir", true).clicked();
+                    if let Some(id) = p.browse_id.strip_prefix(LOCAL_PREFIX) {
+                        if pill_button(ui, "Renomear", false).clicked() {
+                            self.dialog = Some(playlists::Dialog::Rename { id: id.to_string(), name: p.title.clone(), focus: true });
+                        }
+                        if pill_button(ui, "Excluir", false).clicked() {
+                            self.dialog = Some(playlists::Dialog::ConfirmDelete { id: id.to_string() });
+                        }
+                    }
+                });
             });
         });
         ui.add_space(12.0);
@@ -680,6 +899,13 @@ impl App {
     }
 
     fn notice_bar(&mut self, ui: &mut egui::Ui) {
+        if let Some((text, _)) = self.info.clone() {
+            egui::Frame::new().fill(Color32::from_gray(0x26)).corner_radius(8.0).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new(text).color(Color32::WHITE));
+            });
+            ui.add_space(6.0);
+        }
         let Some(n) = self.notice.clone() else { return };
         egui::Frame::new().fill(Color32::from_rgb(0x2e, 0x16, 0x16)).corner_radius(8.0).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -724,7 +950,8 @@ impl App {
             if roomy {
                 let spacing = ui.spacing().item_spacing.x;
                 let total = ui.available_width();
-                let side_w = 300.0;
+                // Com folga, as laterais crescem para caber o botao Mix junto do volume.
+                let side_w = if w >= 1000.0 { 340.0 } else { 300.0 };
                 let mid_w = (total - side_w * 2.0 - spacing * 2.0).max(120.0);
                 ui.horizontal(|ui| {
                     ui.allocate_ui_with_layout(vec2(side_w, PLAYER_H), Layout::left_to_right(Align::Center), |ui| {
@@ -738,7 +965,7 @@ impl App {
                         let block = mid_w.min(480.0);
                         ui.add_space((mid_w - block) / 2.0);
                         ui.allocate_ui_with_layout(vec2(block, PLAYER_H), Layout::left_to_right(Align::Center), |ui| {
-                            now_playing(ui, &st);
+                            self.now_playing(ui, &st);
                         });
                     });
                     ui.allocate_ui_with_layout(vec2(side_w, PLAYER_H), Layout::right_to_left(Align::Center), |ui| {
@@ -748,17 +975,48 @@ impl App {
                 });
             } else {
                 ui.allocate_ui_with_layout(vec2(ui.available_width(), 50.0), Layout::left_to_right(Align::Center), |ui| {
-                    now_playing(ui, &st);
+                    self.now_playing(ui, &st);
                 });
                 ui.horizontal(|ui| {
                     self.controls(ui, &st, &ctx);
-                    ui.label(RichText::new(&time).color(DIM).size(12.0));
+                    if w >= 380.0 {
+                        ui.label(RichText::new(&time).color(DIM).size(12.0));
+                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         self.extras(ui, &st, &ctx, false);
                     });
                 });
             }
         });
+    }
+
+    /// Capa + titulo + artista da faixa atual, seguidos do menu ⋯.
+    fn now_playing(&mut self, ui: &mut egui::Ui, st: &crate::player::PlayerState) {
+        let (rect, _) = ui.allocate_exact_size(Vec2::splat(44.0), Sense::hover());
+        match &st.current {
+            Some(t) => paint_cover(ui, rect, &t.thumb, 6.0, 120),
+            None => {
+                ui.painter().rect_filled(rect, 6.0, Color32::from_gray(40));
+            }
+        }
+        ui.vertical(|ui| {
+            // Reserva o lugar do ⋯ para um titulo longo nao empurra-lo para fora.
+            if st.current.is_some() {
+                ui.set_max_width((ui.available_width() - 44.0).max(40.0));
+            }
+            let (title, sub) = match (&st.current, &st.status) {
+                (_, Status::Error(e)) => ("Não foi possível tocar".to_string(), e.clone()),
+                (Some(t), Status::Loading) => (t.title.clone(), "Carregando...".to_string()),
+                (Some(t), _) if t.album.is_empty() => (t.title.clone(), t.artists.clone()),
+                (Some(t), _) => (t.title.clone(), format!("{} • {}", t.artists, t.album)),
+                (None, _) => ("Nada tocando".to_string(), "Busque uma música".to_string()),
+            };
+            ui.add(egui::Label::new(RichText::new(title).strong().size(15.0)).truncate());
+            ui.add(egui::Label::new(RichText::new(sub).color(DIM)).truncate());
+        });
+        if let Some(track) = &st.current {
+            self.current_track_menu(ui, track);
+        }
     }
 
     /// Anterior, play/pause e proxima.
@@ -782,12 +1040,20 @@ impl App {
     fn extras(&mut self, ui: &mut egui::Ui, st: &crate::player::PlayerState, ctx: &egui::Context, with_volume: bool) {
         ui.spacing_mut().item_spacing.x = 4.0;
 
-        let resp = ui.add_enabled(st.current.is_some(), egui::Button::new(RichText::new("Mix").strong()).corner_radius(16.0).min_size(vec2(52.0, 30.0)));
-        if resp.on_hover_text("Fila infinita a partir desta música").clicked() {
+        // Sem espaco para tudo, o botao Mix sai: "Criar mix" continua no menu ⋯ da faixa.
+        let full_w = if with_volume { 330.0 } else { 180.0 };
+        if ui.available_width() >= full_w {
+            let resp = ui.add_enabled(st.current.is_some(), egui::Button::new(RichText::new("Mix").strong()).corner_radius(16.0).min_size(vec2(52.0, 30.0)));
+            if resp.on_hover_text("Fila infinita a partir desta música").clicked() {
+                self.mix_from_current(ctx);
+            }
+        }
+
+        let liked = st.current.as_ref().is_some_and(|t| self.liked_ids.contains(&t.video_id));
+        let (heart_color, heart_tip) = if liked { (ACCENT, "Remover das curtidas") } else { (DIM, "Curtir") };
+        if icon_button_color(ui, Icon::Heart, 38.0, heart_color).on_hover_text(heart_tip).clicked() {
             if let Some(cur) = st.current.clone() {
-                self.queue = vec![cur];
-                self.qi = 0;
-                self.request_mix(ctx);
+                self.toggle_like(&cur, ctx);
             }
         }
 
@@ -837,6 +1103,15 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         let wide = ui.available_width() >= WIDE_AT;
         self.drain_messages(&ctx);
+        if std::mem::take(&mut self.need_reload) {
+            self.load_tab(&ctx);
+            self.ensure_liked(&ctx);
+        }
+        if let Some((_, until)) = &self.info {
+            if ctx.input(|i| i.time) >= *until {
+                self.info = None;
+            }
+        }
 
         // O automix comecou a proxima sozinho: a fila so acompanha.
         let mut st = self.player.snapshot();
@@ -904,7 +1179,7 @@ impl eframe::App for App {
         if wide {
             egui::Panel::left("nav")
                 .resizable(false)
-                .exact_size(210.0)
+                .exact_size(sidebar::SIDEBAR_W)
                 .frame(egui::Frame::new().fill(BG).inner_margin(Margin::symmetric(8, 0)))
                 .show(ui, |ui| self.sidebar(ui));
         }
@@ -914,12 +1189,13 @@ impl eframe::App for App {
             self.content(ui, wide);
         });
         self.settings_window(&ctx);
+        self.dialogs(&ctx);
     }
 }
 
 // ------------------------------------------------------------------- helpers
 
-const NAV: [(Tab, &str); 3] = [(Tab::Search, "Buscar"), (Tab::Liked, "Curtidas"), (Tab::Playlists, "Playlists")];
+const NAV: [(Tab, &str); 4] = [(Tab::Home, "Início"), (Tab::Search, "Buscar"), (Tab::Liked, "Curtidas"), (Tab::Playlists, "Playlists")];
 
 /// Titulo grande da pagina, com botao "Reproduzir" opcional. Devolve true se clicado.
 fn page_header(ui: &mut egui::Ui, title: &str, sub: &str, wide: bool, show_play: bool) -> bool {
@@ -968,6 +1244,7 @@ fn chip(ui: &mut egui::Ui, label: &str, selected: bool) -> bool {
 
 #[derive(Clone, Copy)]
 enum NavIcon {
+    Home,
     Search,
     Heart,
     List,
@@ -976,6 +1253,10 @@ enum NavIcon {
 fn nav_icon(p: &egui::Painter, icon: NavIcon, c: Pos2, color: Color32) {
     let stroke = Stroke::new(2.0, color);
     match icon {
+        NavIcon::Home => {
+            p.add(egui::Shape::line(vec![c + vec2(-9.0, 0.0), c + vec2(0.0, -8.0), c + vec2(9.0, 0.0)], stroke));
+            p.add(egui::Shape::line(vec![c + vec2(-6.0, -2.5), c + vec2(-6.0, 7.0), c + vec2(6.0, 7.0), c + vec2(6.0, -2.5)], stroke));
+        }
         NavIcon::Search => {
             p.circle_stroke(c + vec2(-1.5, -1.5), 6.0, stroke);
             p.line_segment([c + vec2(2.8, 2.8), c + vec2(7.5, 7.5)], stroke);
@@ -1023,7 +1304,9 @@ fn logo(ui: &mut egui::Ui, with_text: bool) {
 }
 
 fn paint_cover(ui: &egui::Ui, rect: Rect, thumb: &str, radius: f32, size: u32) {
-    if thumb.is_empty() {
+    if let Some(colors) = cover::generated_cover(thumb) {
+        cover::paint_art(ui.painter(), rect, radius, colors);
+    } else if thumb.is_empty() {
         ui.painter().rect_filled(rect, radius, Color32::from_gray(40));
     } else {
         egui::Image::new(thumb_url(thumb, size)).corner_radius(radius).paint_at(ui, rect);
@@ -1040,21 +1323,6 @@ fn play_badge(p: &egui::Painter, c: Pos2, r: f32) {
         Color32::WHITE,
         Stroke::NONE,
     ));
-}
-
-/// Fisher-Yates com xorshift semeado pelo relogio (nao vale a pena uma crate so para isso).
-fn shuffle_in_place<T>(items: &mut [T]) {
-    let mut x = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0x9e37_79b9_7f4a_7c15)
-        | 1;
-    for i in (1..items.len()).rev() {
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        items.swap(i, (x % (i as u64 + 1)) as usize);
-    }
 }
 
 fn paint_row_bg(ui: &egui::Ui, rect: Rect, resp: &egui::Response, active: bool) {
@@ -1075,9 +1343,25 @@ fn paint_text(ui: &egui::Ui, pos: Pos2, text: &str, font: FontId, color: Color32
     ui.painter().galley(pos, galley, color);
 }
 
-fn track_row(ui: &mut egui::Ui, t: &Track, is_current: bool, playing: bool, show_album: bool) -> bool {
+/// O que a linha de uma faixa pede ao app: tocar (clique) ou algo do menu ⋯.
+enum RowAction {
+    Play,
+    ToggleLike,
+    AddToPlaylist,
+    RemoveFromPlaylist,
+}
+
+/// O que o menu ⋯ precisa saber sobre a lista que esta na tela.
+struct RowMenu<'a> {
+    liked_ids: &'a HashSet<String>,
+    /// A lista e uma playlist local: oferece "Remover desta playlist".
+    removable: bool,
+}
+
+fn track_row(ui: &mut egui::Ui, t: &Track, is_current: bool, playing: bool, show_album: bool, menu: &RowMenu) -> Option<RowAction> {
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::click());
     paint_row_bg(ui, rect, &resp, is_current);
+    let liked = menu.liked_ids.contains(&t.video_id);
 
     // Capa; com hover mostra play, na faixa atual mostra o equalizador.
     let img = Rect::from_min_size(rect.min + vec2(8.0, (ROW_H - THUMB) / 2.0), Vec2::splat(THUMB));
@@ -1093,8 +1377,40 @@ fn track_row(ui: &mut egui::Ui, t: &Track, is_current: bool, playing: bool, show
     let dur = if t.duration_secs > 0 { fmt_time(t.duration_secs as u64) } else { String::new() };
     ui.painter().text(pos2(rect.right() - 12.0, rect.center().y), Align2::RIGHT_CENTER, &dur, FontId::proportional(13.0), DIM);
 
+    // Botao ⋯ (so aparece com o mouse na linha ou com o menu aberto) e coracao de curtida.
+    // Criado depois da linha, ele fica por cima e recebe o clique no lugar dela.
+    let btn_rect = Rect::from_center_size(pos2(rect.right() - 12.0 - 48.0 - 14.0, rect.center().y), Vec2::splat(28.0));
+    let btn = ui.interact(btn_rect, resp.id.with("more"), Sense::click());
+    let menu_open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&btn));
+    if ui.rect_contains_pointer(rect) || menu_open {
+        let hot = btn.hovered() || menu_open;
+        if hot {
+            ui.painter().circle_filled(btn_rect.center(), 14.0, Color32::from_white_alpha(24));
+        }
+        let color = if hot { Color32::WHITE } else { DIM };
+        for dy in [-5.0, 0.0, 5.0] {
+            ui.painter().circle_filled(btn_rect.center() + vec2(0.0, dy), 1.7, color);
+        }
+    }
+    if liked {
+        ui.painter().text(pos2(btn_rect.left() - 10.0, rect.center().y), Align2::CENTER_CENTER, "♥", FontId::proportional(15.0), ACCENT);
+    }
+    let mut action = None;
+    egui::Popup::menu(&btn).show(|ui| {
+        ui.set_min_width(200.0);
+        if ui.button(if liked { "Remover das curtidas" } else { "Curtir" }).clicked() {
+            action = Some(RowAction::ToggleLike);
+        }
+        if ui.button("Salvar na playlist").clicked() {
+            action = Some(RowAction::AddToPlaylist);
+        }
+        if menu.removable && ui.button("Remover desta playlist").clicked() {
+            action = Some(RowAction::RemoveFromPlaylist);
+        }
+    });
+
     let tx = img.right() + 14.0;
-    let text_right = rect.right() - 12.0 - 48.0;
+    let text_right = rect.right() - 12.0 - 48.0 - 36.0 - 18.0;
     let total = (text_right - tx).max(40.0);
     let title_color = Color32::WHITE;
     if show_album {
@@ -1107,7 +1423,10 @@ fn track_row(ui: &mut egui::Ui, t: &Track, is_current: bool, playing: bool, show
         let sub = if t.album.is_empty() { t.artists.clone() } else { format!("{} • {}", t.artists, t.album) };
         paint_text(ui, pos2(tx, rect.min.y + 33.0), &sub, FontId::proportional(13.0), DIM, total);
     }
-    resp.clicked()
+    if action.is_none() && resp.clicked() {
+        action = Some(RowAction::Play);
+    }
+    action
 }
 
 /// Tres barras animadas (paradas quando pausado).
@@ -1118,28 +1437,6 @@ fn equalizer(ui: &egui::Ui, c: Pos2, playing: bool) {
         let x = c.x + (i as f32 - 1.0) * 6.0;
         ui.painter().rect_filled(Rect::from_min_max(pos2(x - 1.6, c.y + 8.0 - h), pos2(x + 1.6, c.y + 8.0)), 1.0, Color32::WHITE);
     }
-}
-
-/// Capa + titulo + artista da faixa atual.
-fn now_playing(ui: &mut egui::Ui, st: &crate::player::PlayerState) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::splat(44.0), Sense::hover());
-    match &st.current {
-        Some(t) => paint_cover(ui, rect, &t.thumb, 6.0, 120),
-        None => {
-            ui.painter().rect_filled(rect, 6.0, Color32::from_gray(40));
-        }
-    }
-    ui.vertical(|ui| {
-        let (title, sub) = match (&st.current, &st.status) {
-            (_, Status::Error(e)) => ("Não foi possível tocar".to_string(), e.clone()),
-            (Some(t), Status::Loading) => (t.title.clone(), "Carregando...".to_string()),
-            (Some(t), _) if t.album.is_empty() => (t.title.clone(), t.artists.clone()),
-            (Some(t), _) => (t.title.clone(), format!("{} • {}", t.artists, t.album)),
-            (None, _) => ("Nada tocando".to_string(), "Busque uma música".to_string()),
-        };
-        ui.add(egui::Label::new(RichText::new(title).strong().size(15.0)).truncate());
-        ui.add(egui::Label::new(RichText::new(sub).color(DIM)).truncate());
-    });
 }
 
 struct BarOut {
@@ -1182,6 +1479,8 @@ enum Icon {
     Shuffle,
     Volume,
     VolumeMuted,
+    Heart,
+    More,
 }
 
 fn icon_button(ui: &mut egui::Ui, icon: Icon, size: f32) -> egui::Response {
@@ -1225,7 +1524,8 @@ fn icon_button_color(ui: &mut egui::Ui, icon: Icon, size: f32, base: Color32) ->
     if hot {
         ui.painter().circle_filled(rect.center(), size / 2.0, Color32::from_white_alpha(18));
     }
-    let color = if hot { Color32::WHITE } else { base };
+    // O coracao curtido continua vermelho no hover.
+    let color = if hot && !matches!(icon, Icon::Heart) { Color32::WHITE } else { base };
     let c = rect.center();
     let s = size * 0.20;
     let p = ui.painter();
@@ -1271,6 +1571,14 @@ fn icon_button_color(ui: &mut egui::Ui, icon: Icon, size: f32, base: Color32) ->
             let o = c + vec2(s * 1.5, 0.0);
             p.line_segment([o + vec2(-s * 0.7, -s * 0.7), o + vec2(s * 0.7, s * 0.7)], stroke);
             p.line_segment([o + vec2(-s * 0.7, s * 0.7), o + vec2(s * 0.7, -s * 0.7)], stroke);
+        }
+        Icon::Heart => {
+            p.text(c, Align2::CENTER_CENTER, "♥", FontId::proportional(size * 0.5), color);
+        }
+        Icon::More => {
+            for dy in [-6.0, 0.0, 6.0] {
+                p.circle_filled(c + vec2(0.0, dy), 2.0, color);
+            }
         }
         Icon::Play => {
             p.add(egui::Shape::convex_polygon(tri(c.x + s * 0.2, 1.0), color, Stroke::NONE));

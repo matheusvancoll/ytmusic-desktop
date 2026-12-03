@@ -23,6 +23,13 @@ pub fn unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
+pub fn unix_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 /// Data UTC de hoje como `YYYYMMDD`, usada na versao do cliente InnerTube.
 pub fn today_yyyymmdd() -> String {
     let days = (unix_secs() / 86_400) as i64;
@@ -38,6 +45,21 @@ pub fn today_yyyymmdd() -> String {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = if m <= 2 { y + 1 } else { y };
     format!("{y:04}{m:02}{d:02}")
+}
+
+/// Fisher-Yates com xorshift semeado pelo relogio (nao vale a pena uma crate so para isso).
+pub fn shuffle_in_place<T>(items: &mut [T]) {
+    let mut x = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x9e37_79b9_7f4a_7c15)
+        | 1;
+    for i in (1..items.len()).rev() {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        items.swap(i, (x % (i as u64 + 1)) as usize);
+    }
 }
 
 /// Formata segundos como `m:ss` (ou `h:mm:ss`).

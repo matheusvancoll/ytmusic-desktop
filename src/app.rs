@@ -44,6 +44,8 @@ enum Tab {
 }
 
 enum Msg {
+    /// Resposta de um pedido feito pela sessao N; descartada se a conta mudou desde entao.
+    FromSession(u64, Box<Msg>),
     Search(Result<Vec<Track>, String>),
     Liked(Result<Vec<Track>, String>),
     Playlists(Result<Vec<Playlist>, String>),
@@ -68,6 +70,8 @@ enum Msg {
 
 pub struct App {
     client: Client,
+    /// Muda a cada conectar/desconectar.
+    session: u64,
     player: Player,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
@@ -90,6 +94,9 @@ pub struct App {
     home_pending: bool,
     liked_pending: bool,
     playlists_pending: bool,
+    /// A ultima tentativa falhou: so pede de novo quando o usuario agir (sem repetir a cada quadro).
+    liked_failed: bool,
+    playlists_failed: bool,
     shelf_offsets: HashMap<usize, f32>,
     /// Ids das faixas curtidas na conta (para o coracao). Vazio sem login.
     liked_ids: HashSet<String>,
@@ -178,9 +185,11 @@ impl App {
         let (tx, rx) = channel();
         let client = Client::new(Auth::load());
         let (automix, automix_secs) = crate::player::load_automix();
+        let (library, library_warning) = Library::load();
         let mut app = App {
             player: Player::new(cc.egui_ctx.clone()),
             client,
+            session: 0,
             tx,
             rx,
             tab: Tab::Home,
@@ -197,9 +206,11 @@ impl App {
             home_pending: false,
             liked_pending: false,
             playlists_pending: false,
+            liked_failed: false,
+            playlists_failed: false,
             shelf_offsets: HashMap::new(),
             liked_ids: HashSet::new(),
-            library: Library::load(),
+            library,
             dialog: None,
             info: None,
             need_reload: true,
@@ -215,7 +226,7 @@ impl App {
             repeat: Repeat::Off,
             shuffle: false,
             volume_before_mute: 0.5,
-            notice: None,
+            notice: library_warning,
             show_settings: false,
             settings_page: settings::Page::Account,
             update_state: update::UpdateState::Idle,
@@ -276,9 +287,9 @@ impl App {
     // ------------------------------------------------------------ background
 
     fn spawn(&self, ctx: &egui::Context, job: impl FnOnce(Client) -> Msg + Send + 'static) {
-        let (client, tx, ctx) = (self.client.clone(), self.tx.clone(), ctx.clone());
+        let (client, tx, ctx, session) = (self.client.clone(), self.tx.clone(), ctx.clone(), self.session);
         std::thread::spawn(move || {
-            let _ = tx.send(job(client));
+            let _ = tx.send(Msg::FromSession(session, Box::new(job(client))));
             ctx.request_repaint();
         });
     }
@@ -286,9 +297,9 @@ impl App {
     fn refresh_account(&mut self) {
         self.account_name = None;
         if self.client.is_logged_in() {
-            let (client, tx) = (self.client.clone(), self.tx.clone());
+            let (client, tx, session) = (self.client.clone(), self.tx.clone(), self.session);
             std::thread::spawn(move || {
-                let _ = tx.send(Msg::Account(client.account_name()));
+                let _ = tx.send(Msg::FromSession(session, Box::new(Msg::Account(client.account_name()))));
             });
         }
     }
@@ -318,6 +329,12 @@ impl App {
 
     fn apply_auth(&mut self, auth: Option<Auth>) {
         self.client = Client::new(auth);
+        // Respostas pedidas com a conta anterior passam a ser ignoradas.
+        self.session += 1;
+        self.loading = false;
+        self.mix_pending = false;
+        self.liked_failed = false;
+        self.playlists_failed = false;
         self.liked = None;
         self.liked_ids.clear();
         self.playlists = None;
@@ -334,7 +351,13 @@ impl App {
 
     fn drain_messages(&mut self, ctx: &egui::Context) {
         while let Ok(msg) = self.rx.try_recv() {
+            let msg = match msg {
+                Msg::FromSession(session, inner) if session == self.session => *inner,
+                Msg::FromSession(..) => continue,
+                other => other,
+            };
             match msg {
+                Msg::FromSession(..) => {}
                 Msg::Search(r) => {
                     self.loading = false;
                     match r {
@@ -352,7 +375,7 @@ impl App {
                             self.liked = Some(t);
                         }
                         Err(e) => {
-                            self.liked = Some(Vec::new());
+                            self.liked_failed = true;
                             self.notice = Some(e);
                         }
                     }
@@ -363,7 +386,7 @@ impl App {
                     match r {
                         Ok(p) => self.playlists = Some(p),
                         Err(e) => {
-                            self.playlists = Some(Vec::new());
+                            self.playlists_failed = true;
                             self.notice = Some(e);
                         }
                     }
@@ -556,6 +579,8 @@ impl App {
         self.tab = tab;
         self.open_playlist = None;
         self.opening = None;
+        self.liked_failed = false;
+        self.playlists_failed = false;
         self.load_tab(ctx);
     }
 
@@ -578,7 +603,7 @@ impl App {
 
     /// Carrega as curtidas da conta (tambem alimenta o coracao das faixas). Sem login, nao faz nada.
     fn ensure_liked(&mut self, ctx: &egui::Context) {
-        if self.client.is_logged_in() && self.liked.is_none() && !self.liked_pending {
+        if self.client.is_logged_in() && self.liked.is_none() && !self.liked_pending && !self.liked_failed {
             self.liked_pending = true;
             self.loading = true;
             self.spawn(ctx, |c| Msg::Liked(c.liked()));
@@ -586,11 +611,19 @@ impl App {
     }
 
     fn ensure_playlists(&mut self, ctx: &egui::Context) {
-        if self.client.is_logged_in() && self.playlists.is_none() && !self.playlists_pending {
+        if self.client.is_logged_in() && self.playlists.is_none() && !self.playlists_pending && !self.playlists_failed {
             self.playlists_pending = true;
             self.loading = true;
             self.spawn(ctx, |c| Msg::Playlists(c.library_playlists()));
         }
+    }
+
+    /// Pede de novo o que falhou da conta (curtidas e playlists).
+    fn retry_account(&mut self, ctx: &egui::Context) {
+        self.liked_failed = false;
+        self.playlists_failed = false;
+        self.ensure_liked(ctx);
+        self.ensure_playlists(ctx);
     }
 
     fn set_info(&mut self, ctx: &egui::Context, text: &str) {
@@ -790,6 +823,14 @@ impl App {
                         }
                         self.track_list(ui, &list, false);
                     }
+                    None if self.liked_failed => {
+                        empty_state(ui, "Não foi possível carregar as curtidas", "Confira a conexão e tente de novo.");
+                        ui.vertical_centered(|ui| {
+                            if pill_button(ui, "Tentar de novo", true).clicked() {
+                                self.retry_account(&ui.ctx().clone());
+                            }
+                        });
+                    }
                     None => empty_state(ui, "Carregando...", ""),
                 }
             }
@@ -801,6 +842,7 @@ impl App {
         ui.add_space(10.0);
         if chip(ui, "‹ Voltar", false) {
             self.open_playlist = None;
+            self.opening = None; // uma playlist ainda carregando nao deve reaparecer
             return;
         }
         ui.add_space(10.0);
@@ -831,7 +873,7 @@ impl App {
                     play =pill_button(ui, "▶  Reproduzir", true).clicked();
                     if let Some(id) = p.browse_id.strip_prefix(LOCAL_PREFIX) {
                         if pill_button(ui, "Renomear", false).clicked() {
-                            self.dialog = Some(playlists::Dialog::Rename { id: id.to_string(), name: p.title.clone() });
+                            self.dialog = Some(playlists::Dialog::Rename { id: id.to_string(), name: p.title.clone(), focus: true });
                         }
                         if pill_button(ui, "Excluir", false).clicked() {
                             self.dialog = Some(playlists::Dialog::ConfirmDelete { id: id.to_string() });
@@ -908,7 +950,8 @@ impl App {
             if roomy {
                 let spacing = ui.spacing().item_spacing.x;
                 let total = ui.available_width();
-                let side_w = 300.0;
+                // Com folga, as laterais crescem para caber o botao Mix junto do volume.
+                let side_w = if w >= 1000.0 { 340.0 } else { 300.0 };
                 let mid_w = (total - side_w * 2.0 - spacing * 2.0).max(120.0);
                 ui.horizontal(|ui| {
                     ui.allocate_ui_with_layout(vec2(side_w, PLAYER_H), Layout::left_to_right(Align::Center), |ui| {
@@ -936,7 +979,9 @@ impl App {
                 });
                 ui.horizontal(|ui| {
                     self.controls(ui, &st, &ctx);
-                    ui.label(RichText::new(&time).color(DIM).size(12.0));
+                    if w >= 380.0 {
+                        ui.label(RichText::new(&time).color(DIM).size(12.0));
+                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         self.extras(ui, &st, &ctx, false);
                     });
@@ -995,9 +1040,13 @@ impl App {
     fn extras(&mut self, ui: &mut egui::Ui, st: &crate::player::PlayerState, ctx: &egui::Context, with_volume: bool) {
         ui.spacing_mut().item_spacing.x = 4.0;
 
-        let resp = ui.add_enabled(st.current.is_some(), egui::Button::new(RichText::new("Mix").strong()).corner_radius(16.0).min_size(vec2(52.0, 30.0)));
-        if resp.on_hover_text("Fila infinita a partir desta música").clicked() {
-            self.mix_from_current(ctx);
+        // Sem espaco para tudo, o botao Mix sai: "Criar mix" continua no menu ⋯ da faixa.
+        let full_w = if with_volume { 330.0 } else { 180.0 };
+        if ui.available_width() >= full_w {
+            let resp = ui.add_enabled(st.current.is_some(), egui::Button::new(RichText::new("Mix").strong()).corner_radius(16.0).min_size(vec2(52.0, 30.0)));
+            if resp.on_hover_text("Fila infinita a partir desta música").clicked() {
+                self.mix_from_current(ctx);
+            }
         }
 
         let liked = st.current.as_ref().is_some_and(|t| self.liked_ids.contains(&t.video_id));

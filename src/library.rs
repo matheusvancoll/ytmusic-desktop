@@ -4,7 +4,8 @@
 use crate::util;
 use crate::ytm::Track;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
 /// Prefixo do `browse_id` com que uma playlist local aparece na UI (que reaproveita
 /// `ytm::Playlist` para as playlists da conta e as locais).
@@ -25,6 +26,9 @@ pub struct LocalPlaylist {
 #[serde(default)]
 pub struct Library {
     pub playlists: Vec<LocalPlaylist>,
+    /// O arquivo existe mas nao pode ser preservado: salvar apagaria o que ha nele.
+    #[serde(skip)]
+    read_only: bool,
 }
 
 fn file() -> PathBuf {
@@ -32,17 +36,47 @@ fn file() -> PathBuf {
 }
 
 impl Library {
-    pub fn load() -> Library {
-        std::fs::read_to_string(file()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+    /// Le o arquivo. A segunda parte e um aviso quando ele existe mas nao pode ser lido:
+    /// nesse caso o conteudo e preservado (copia ao lado, ou salvamento bloqueado).
+    pub fn load() -> (Library, Option<String>) {
+        Library::load_from(&file())
+    }
+
+    fn load_from(path: &Path) -> (Library, Option<String>) {
+        let blocked = || Library { read_only: true, ..Library::default() };
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Library::default(), None),
+            Err(e) => {
+                return (blocked(), Some(format!("Não foi possível ler as playlists deste PC ({e}). Feche e abra o app para tentar de novo.")));
+            }
+        };
+        if let Ok(library) = serde_json::from_slice(&bytes) {
+            return (library, None);
+        }
+        let name = format!("playlists-danificado-{}.json", util::unix_millis());
+        match std::fs::copy(path, path.with_file_name(&name)) {
+            Ok(_) => (Library::default(), Some(format!("O arquivo de playlists está danificado. Uma cópia foi guardada como {name}, na mesma pasta."))),
+            Err(e) => (blocked(), Some(format!("O arquivo de playlists está danificado e não pôde ser copiado ({e}). Nada será salvo por cima dele."))),
+        }
+    }
+
+    pub fn save(&self) -> Result<(), String> {
+        self.save_to(&file())
     }
 
     /// Grava em arquivo temporario e renomeia, para um crash no meio nao corromper a lista.
-    pub fn save(&self) -> Result<(), String> {
+    fn save_to(&self, path: &Path) -> Result<(), String> {
+        if self.read_only {
+            return Err("As playlists não foram salvas: o arquivo atual não pôde ser lido. Feche e abra o app.".into());
+        }
+        let fail = |e: std::io::Error| format!("Não foi possível salvar as playlists: {e}");
         let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        let path = file();
         let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, json).map_err(|e| format!("Não foi possível salvar as playlists: {e}"))?;
-        std::fs::rename(&tmp, &path).map_err(|e| format!("Não foi possível salvar as playlists: {e}"))
+        let mut out = std::fs::File::create(&tmp).map_err(fail)?;
+        out.write_all(json.as_bytes()).and_then(|_| out.sync_all()).map_err(fail)?;
+        drop(out);
+        std::fs::rename(&tmp, path).map_err(fail)
     }
 
     pub fn get(&self, id: &str) -> Option<&LocalPlaylist> {
@@ -145,6 +179,56 @@ mod tests {
         assert_eq!(lib.get(&id).unwrap().name, "Estudo", "nome vazio nao renomeia");
         lib.delete(&id);
         assert!(lib.get(&id).is_none());
+    }
+
+    /// Pasta temporaria propria de cada teste.
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("ytmusic-lib-{name}-{}-{}", std::process::id(), util::unix_millis()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn saves_and_loads_from_disk() {
+        let dir = scratch("save");
+        let path = dir.join("playlists.json");
+        let (mut lib, warning) = Library::load_from(&path);
+        assert!(lib.playlists.is_empty() && warning.is_none(), "sem arquivo nao e erro");
+        lib.create("Mix");
+        lib.save_to(&path).unwrap();
+        assert_eq!(Library::load_from(&path).0.playlists, lib.playlists);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn damaged_file_is_never_lost() {
+        let dir = scratch("damaged");
+        let path = dir.join("playlists.json");
+        std::fs::write(&path, "{\"playlists\": [ cortado").unwrap();
+        let (mut lib, warning) = Library::load_from(&path);
+        assert!(warning.is_some());
+        lib.create("Nova");
+        lib.save_to(&path).unwrap();
+        let copies: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with("playlists-danificado-"))
+            .collect();
+        assert_eq!(copies.len(), 1);
+        assert!(std::fs::read_to_string(&copies[0]).unwrap().contains("cortado"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn unreadable_file_blocks_saving() {
+        // Uma pasta no lugar do arquivo: existe, mas a leitura falha.
+        let dir = scratch("locked");
+        let path = dir.join("playlists.json");
+        std::fs::create_dir(&path).unwrap();
+        let (lib, warning) = Library::load_from(&path);
+        assert!(warning.is_some());
+        assert!(lib.save_to(&path).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -11,7 +11,7 @@ pub(super) enum Dialog {
     /// Escolher onde guardar `track` (local ou da conta), ou criar uma playlist nova com ela.
     AddTo { track: Track },
     NewPlaylist(Box<create::Draft>),
-    Rename { id: String, name: String },
+    Rename { id: String, name: String, focus: bool },
     ConfirmDelete { id: String },
 }
 
@@ -76,6 +76,10 @@ impl App {
 
     pub(super) fn open_local(&mut self, id: &str) {
         self.opening = None;
+        self.show_local(id);
+    }
+
+    fn show_local(&mut self, id: &str) {
         self.open_playlist = self.library.get(id).map(|p| (local_as_playlist(p), p.tracks.clone()));
     }
 
@@ -83,7 +87,7 @@ impl App {
     fn refresh_open_local(&mut self) {
         let id = self.open_playlist.as_ref().and_then(|(p, _)| p.browse_id.strip_prefix(LOCAL_PREFIX)).map(str::to_string);
         if let Some(id) = id {
-            self.open_local(&id);
+            self.show_local(&id);
         }
     }
 
@@ -117,6 +121,7 @@ impl App {
     }
 
     pub(super) fn open_add_to(&mut self, track: Track, ctx: &egui::Context) {
+        self.playlists_failed = false;
         self.ensure_playlists(ctx);
         self.dialog = Some(Dialog::AddTo { track });
     }
@@ -133,6 +138,7 @@ impl App {
 
         let sub = match (logged, account_loaded) {
             (true, true) => format!("{} no total, locais e da sua conta", list.len()),
+            (true, false) if self.playlists_failed => "Não foi possível carregar as da sua conta".to_string(),
             (true, false) => "Carregando as da sua conta...".to_string(),
             (false, _) => format!("{} neste computador", list.len()),
         };
@@ -140,6 +146,9 @@ impl App {
         ui.horizontal(|ui| {
             if pill_button(ui, "+  Nova playlist", false).clicked() {
                 self.open_new_playlist(None);
+            }
+            if logged && self.playlists_failed && pill_button(ui, "Tentar de novo", false).clicked() {
+                self.retry_account(&ui.ctx().clone());
             }
             if !logged {
                 ui.label(RichText::new("Conecte sua conta para ver também as playlists do YouTube Music.").color(DIM));
@@ -161,7 +170,7 @@ impl App {
         let close = match &mut dialog {
             Dialog::AddTo { track } => self.add_to_dialog(ctx, track),
             Dialog::NewPlaylist(draft) => self.new_playlist_dialog(ctx, draft),
-            Dialog::Rename { id, name } => self.rename_dialog(ctx, id, name),
+            Dialog::Rename { id, name, focus } => self.rename_dialog(ctx, id, name, focus),
             Dialog::ConfirmDelete { id } => self.delete_dialog(ctx, id),
         };
         // Se algum botao abriu outro dialogo, ele vence.
@@ -170,13 +179,14 @@ impl App {
         }
     }
 
-    fn rename_dialog(&mut self, ctx: &egui::Context, id: &str, name: &mut String) -> bool {
+    fn rename_dialog(&mut self, ctx: &egui::Context, id: &str, name: &mut String, focus: &mut bool) -> bool {
         let (mut confirm, mut cancel) = (false, false);
         let dismissed = modal(ctx, "rename", 400.0, |ui| {
             cancel |= header(ui, "Renomear playlist", "");
             ui.add_space(16.0);
             let field = text_field(ui, name, Field { label: "Título", hint: "Novo nome", limit: 150, rows: 1, accent: ACCENT });
-            if ui.memory(|m| m.focused().is_none()) {
+            // Foco so na abertura: pedi-lo de novo apagaria o "perdeu o foco" do Enter.
+            if std::mem::take(focus) {
                 field.request_focus();
             }
             let enter = submitted(ui, &field);
@@ -223,6 +233,7 @@ impl App {
             .iter()
             .map(|p| (p.id.clone(), local_as_playlist(p), p.tracks.iter().any(|t| t.video_id == track.video_id)))
             .collect();
+        let failed = self.playlists_failed;
         let account: Option<Vec<Playlist>> = self.playlists.as_ref().map(|l| l.iter().filter(|p| editable_account_playlist(p)).cloned().collect());
         let mut to_local: Option<String> = None;
         let mut to_account: Option<Playlist> = None;
@@ -248,7 +259,8 @@ impl App {
                     section(ui, "NA SUA CONTA DO YOUTUBE MUSIC");
                     match &account {
                         None => {
-                            ui.label(RichText::new("Carregando...").color(DIM));
+                            let text = if failed { "Não foi possível carregar agora." } else { "Carregando..." };
+                            ui.label(RichText::new(text).color(DIM));
                         }
                         Some(list) if list.is_empty() => {
                             ui.label(RichText::new("Nenhuma playlist sua ainda.").color(DIM));

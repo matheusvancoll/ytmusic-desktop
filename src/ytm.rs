@@ -159,13 +159,19 @@ impl Client {
 
     fn browse_tracks(&self, browse_id: &str) -> Result<Vec<Track>, String> {
         let mut resp = self.post("browse", json!({ "browseId": browse_id }))?;
-        let mut tracks = parse_tracks(&resp);
+        // Paginas de album nao repetem artista e album em cada linha: vem do cabecalho.
+        let album = if browse_id.starts_with("MPRE") { album_header(&resp) } else { None };
+        let parse = |page: &Value| match &album {
+            Some(album) => parse_album_tracks(page, album),
+            None => parse_tracks(page),
+        };
+        let mut tracks = parse(&resp);
         // Listas grandes vem em paginas; segue o token de continuacao.
         for _ in 0..20 {
             let Some(token) = continuation_token(&resp) else { break };
             match self.post("browse", json!({ "continuation": token })) {
                 Ok(next) => {
-                    let more = parse_tracks(&next);
+                    let more = parse(&next);
                     if more.is_empty() {
                         break;
                     }
@@ -505,6 +511,41 @@ fn parse_panel_item(r: &Value) -> Option<Track> {
     })
 }
 
+struct Album {
+    title: String,
+    artist: String,
+}
+
+fn album_header(resp: &Value) -> Option<Album> {
+    let mut headers = Vec::new();
+    find_all(resp, "musicResponsiveHeaderRenderer", &mut headers);
+    let header = headers.first()?;
+    Some(Album {
+        title: header.get("title").and_then(text_of)?,
+        artist: header.get("straplineTextOne").and_then(text_of).unwrap_or_default(),
+    })
+}
+
+/// Faixas de um album. A coluna de artista costuma vir vazia (vale o artista do album) e
+/// a seguinte traz a contagem de reproducoes, que o leitor generico confundiria com ele.
+fn parse_album_tracks(resp: &Value, album: &Album) -> Vec<Track> {
+    let mut items = Vec::new();
+    find_all(resp, "musicResponsiveListItemRenderer", &mut items);
+    let mut seen = std::collections::HashSet::new();
+    items
+        .into_iter()
+        .filter_map(|r| {
+            let mut track = parse_list_item(r)?;
+            let own = r.pointer("/flexColumns/1/musicResponsiveListItemFlexColumnRenderer/text").map(runs).unwrap_or_default();
+            let (artists, _, _) = split_meta(&own);
+            track.artists = if artists.is_empty() { album.artist.clone() } else { artists };
+            track.album = album.title.clone();
+            Some(track)
+        })
+        .filter(|t| seen.insert(t.video_id.clone()))
+        .collect()
+}
+
 /// Musicas de uma resposta de busca / playlist / curtidas.
 pub fn parse_tracks(resp: &Value) -> Vec<Track> {
     let mut items = Vec::new();
@@ -731,6 +772,36 @@ mod tests {
             HomeItem::Playlist(p) => assert_eq!(p.browse_id, "VLRDTMAKxyz"),
             other => panic!("esperava mix, veio {other:?}"),
         }
+    }
+
+    #[test]
+    fn album_rows_take_artist_and_album_from_the_header() {
+        let column = |runs: Value| json!({ "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": runs } } });
+        let row = |id: &str, artist: Value| {
+            json!({ "musicResponsiveListItemRenderer": {
+                "playlistItemData": { "videoId": id },
+                "flexColumns": [column(json!([{ "text": "Faixa" }])), column(artist), column(json!([{ "text": "Tocou 352 mi vezes" }]))],
+                "fixedColumns": [{ "musicResponsiveListItemFixedColumnRenderer": { "text": { "runs": [{ "text": "4:21" }] } } }],
+            } })
+        };
+        let resp = json!({
+            "header": { "musicResponsiveHeaderRenderer": { "title": { "runs": [{ "text": "Abbey Road" }] }, "straplineTextOne": { "runs": [{ "text": "The Beatles" }] } } },
+            "rows": [row("a", json!([])), row("b", json!([{ "text": "Convidado" }]))],
+        });
+        let tracks = parse_album_tracks(&resp, &album_header(&resp).unwrap());
+        assert_eq!(tracks.len(), 2);
+        assert_eq!((tracks[0].artists.as_str(), tracks[0].album.as_str(), tracks[0].duration_secs), ("The Beatles", "Abbey Road", 261));
+        assert_eq!(tracks[1].artists, "Convidado");
+    }
+
+    #[test]
+    #[ignore]
+    fn live_album() {
+        let tracks = Client::new(None).playlist("MPREb_LQwx7Jq6u9H").unwrap();
+        for t in tracks.iter().take(3) {
+            println!("{} | {} | {} | {}s", t.title, t.artists, t.album, t.duration_secs);
+        }
+        assert!(tracks.iter().all(|t| !t.artists.contains("vezes") && !t.album.is_empty()));
     }
 
     #[test]

@@ -46,9 +46,11 @@ impl App {
         if let (true, Some(account)) = (logged, &self.playlists) {
             list.extend(account.iter().cloned());
         }
-        let loading = logged && self.playlists.is_none();
+        let failed = logged && self.playlists_failed;
+        let loading = logged && self.playlists.is_none() && !failed;
 
         let mut picked = None;
+        let mut retry = false;
         egui::ScrollArea::vertical().id_salt("sidebar-playlists").auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
             for p in &list {
@@ -57,7 +59,9 @@ impl App {
                     picked = Some(action);
                 }
             }
-            let hint = if loading {
+            let hint = if failed {
+                "Não carregou as playlists da conta."
+            } else if loading {
                 "Carregando as da sua conta..."
             } else if list.is_empty() {
                 "Suas playlists aparecem aqui."
@@ -71,7 +75,17 @@ impl App {
                     ui.add(egui::Label::new(RichText::new(hint).size(12.5).color(DIM)).wrap());
                 });
             }
+            if failed {
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(14.0);
+                    retry = pill_button(ui, "Tentar de novo", false).clicked();
+                });
+            }
         });
+        if retry {
+            self.retry_account(&ctx);
+        }
 
         match picked {
             Some(Picked::Open(p)) => self.open_item(&ctx, p),

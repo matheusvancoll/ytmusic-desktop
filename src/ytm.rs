@@ -179,8 +179,19 @@ impl Client {
     }
 
     pub fn library_playlists(&self) -> Result<Vec<Playlist>, String> {
-        let resp = self.post("browse", json!({ "browseId": "FEmusic_liked_playlists" }))?;
-        Ok(parse_playlists(&resp))
+        let mut resp = self.post("browse", json!({ "browseId": "FEmusic_liked_playlists" }))?;
+        let mut list = parse_playlists(&resp);
+        for _ in 0..10 {
+            let Some(token) = continuation_token(&resp) else { break };
+            let Ok(next) = self.post("browse", json!({ "continuation": token })) else { break };
+            let more = parse_playlists(&next);
+            if more.is_empty() {
+                break;
+            }
+            list.extend(more);
+            resp = next;
+        }
+        Ok(list)
     }
 
     /// "Mix": fila automatica baseada numa musica (o "Iniciar radio" do app).

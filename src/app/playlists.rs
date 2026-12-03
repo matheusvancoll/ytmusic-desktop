@@ -16,7 +16,7 @@ pub(super) enum Dialog {
 }
 
 /// Uma playlist local na forma que a UI usa para as da conta (`browse_id` com prefixo `local:`).
-fn local_as_playlist(p: &LocalPlaylist) -> Playlist {
+pub(super) fn local_as_playlist(p: &LocalPlaylist) -> Playlist {
     let n = p.tracks.len();
     Playlist {
         browse_id: format!("{LOCAL_PREFIX}{}", p.id),
@@ -75,6 +75,7 @@ impl App {
     }
 
     pub(super) fn open_local(&mut self, id: &str) {
+        self.opening = None;
         self.open_playlist = self.library.get(id).map(|p| (local_as_playlist(p), p.tracks.clone()));
     }
 

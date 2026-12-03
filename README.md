@@ -53,6 +53,7 @@ Get-FileHash .\YTMusic-Setup-<versão>.exe -Algorithm SHA256
 - **Curtir de verdade**: o coração do player e o menu **⋯** de cada música curtem na sua conta do YouTube Music (a música entra em *Músicas que você curtiu*).
 - **Menu da música atual**: o **⋯** ao lado do que está tocando reúne criar mix, curtir, salvar na playlist e copiar o link.
 - **Playlists**: crie playlists locais, que ficam só neste PC e funcionam sem conta, ou salve músicas nas playlists da sua conta pelo menu **⋯ → Salvar na playlist**. A tela de nova playlist tem prévia da capa ao vivo, cores à escolha, descrição e, na conta, privacidade (privada, não listada ou pública).
+- **Playlists na barra lateral**: como no YouTube Music, a lista fica sempre à mão, com **Nova playlist** no topo e um botão de tocar ao passar o mouse.
 - **Mix infinito**: toque em uma música e a fila continua sozinha com faixas parecidas.
 - **Controles completos**: anterior, play/pause, próxima, buscar no tempo, volume (lembrado entre sessões), repetir (fila ou faixa), aleatório e silenciar.
 - **Responsivo**: em janelas estreitas o menu lateral vira abas e o player se reorganiza em duas linhas.

@@ -18,6 +18,7 @@ mod home;
 mod menu;
 mod playlists;
 mod settings;
+mod sidebar;
 mod update;
 mod widgets;
 
@@ -47,6 +48,8 @@ enum Msg {
     Liked(Result<Vec<Track>, String>),
     Playlists(Result<Vec<Playlist>, String>),
     PlaylistTracks(Playlist, Result<Vec<Track>, String>),
+    /// Faixas pedidas pelo botao de tocar da lista lateral (browse_id da playlist).
+    PlayPlaylist(String, Result<Vec<Track>, String>),
     Mix(String, Result<Vec<Track>, String>),
     Home(Result<Vec<Shelf>, String>),
     /// Resultado de curtir/descurtir: id da faixa, o que se pediu (true = curtir).
@@ -76,6 +79,10 @@ pub struct App {
     liked: Option<Vec<Track>>,
     playlists: Option<Vec<Playlist>>,
     open_playlist: Option<(Playlist, Vec<Track>)>,
+    /// browse_id das playlists pedidas a API e ainda esperadas (para abrir / para tocar).
+    /// Respostas de um pedido que o usuario ja deixou para tras sao ignoradas.
+    opening: Option<String>,
+    play_wanted: Option<String>,
     loading: bool,
 
     /// Pagina inicial (None = ainda nao carregou) e a rolagem de cada prateleira.
@@ -183,6 +190,8 @@ impl App {
             liked: None,
             playlists: None,
             open_playlist: None,
+            opening: None,
+            play_wanted: None,
             loading: false,
             home: None,
             home_pending: false,
@@ -291,6 +300,7 @@ impl App {
         }
         self.tab = Tab::Search;
         self.open_playlist = None;
+        self.opening = None;
         self.loading = true;
         self.notice = None;
         self.last_query = q.clone();
@@ -312,6 +322,8 @@ impl App {
         self.liked_ids.clear();
         self.playlists = None;
         self.open_playlist = None;
+        self.opening = None;
+        self.play_wanted = None;
         self.home = None;
         self.home_pending = false;
         self.liked_pending = false;
@@ -358,6 +370,10 @@ impl App {
                 }
                 Msg::PlaylistTracks(p, r) => {
                     self.loading = false;
+                    if self.opening.as_deref() != Some(p.browse_id.as_str()) {
+                        continue;
+                    }
+                    self.opening = None;
                     match r {
                         Ok(mut t) => {
                             // Faixas de album vem sem capa propria: usa a do album.
@@ -366,6 +382,18 @@ impl App {
                             }
                             self.open_playlist = Some((p, t));
                         }
+                        Err(e) => self.notice = Some(e),
+                    }
+                }
+                Msg::PlayPlaylist(id, r) => {
+                    self.loading = false;
+                    if self.play_wanted.as_deref() != Some(id.as_str()) {
+                        continue;
+                    }
+                    self.play_wanted = None;
+                    match r {
+                        Ok(t) if t.is_empty() => self.set_info(ctx, "Essa playlist ainda está vazia."),
+                        Ok(t) => self.play_from(&t, 0, false, ctx),
                         Err(e) => self.notice = Some(e),
                     }
                 }
@@ -442,6 +470,7 @@ impl App {
 
     fn play_from(&mut self, list: &[Track], index: usize, with_mix: bool, ctx: &egui::Context) {
         let Some(track) = list.get(index).cloned() else { return };
+        self.play_wanted = None;
         self.consecutive_errors = 0;
         if with_mix {
             self.queue = vec![track.clone()];
@@ -526,6 +555,7 @@ impl App {
     fn switch_tab(&mut self, tab: Tab, ctx: &egui::Context) {
         self.tab = tab;
         self.open_playlist = None;
+        self.opening = None;
         self.load_tab(ctx);
     }
 
@@ -647,21 +677,6 @@ impl App {
         }
     }
 
-    fn sidebar(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(6.0);
-        for (tab, label) in NAV {
-            let icon = match tab {
-                Tab::Home => NavIcon::Home,
-                Tab::Search => NavIcon::Search,
-                Tab::Liked => NavIcon::Heart,
-                Tab::Playlists => NavIcon::List,
-            };
-            if nav_item(ui, label, icon, self.tab == tab) {
-                self.switch_tab(tab, &ui.ctx().clone());
-            }
-        }
-    }
-
     fn track_list(&mut self, ui: &mut egui::Ui, tracks: &[Track], with_mix: bool) {
         let st = self.player.snapshot();
         let current = st.current.map(|t| t.video_id);
@@ -671,7 +686,9 @@ impl App {
         let menu = RowMenu { liked_ids: &self.liked_ids, removable };
         let mut acted = None;
         ui.spacing_mut().item_spacing.y = 0.0;
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, ROW_H, tracks.len(), |ui, range| {
+        // Cada lista guarda a propria rolagem (trocar de playlist pela lateral volta ao topo dela).
+        let salt = self.open_playlist.as_ref().map_or("", |(p, _)| p.browse_id.as_str()).to_string();
+        egui::ScrollArea::vertical().id_salt(("tracks", salt)).auto_shrink([false, false]).show_rows(ui, ROW_H, tracks.len(), |ui, range| {
             for i in range {
                 let t = &tracks[i];
                 let is_current = current.as_deref() == Some(t.video_id.as_str());
@@ -733,6 +750,7 @@ impl App {
         }
         self.loading = true;
         let id = p.browse_id.clone();
+        self.opening = Some(id.clone());
         self.spawn(ctx, move |c| Msg::PlaylistTracks(p, c.playlist(&id)));
     }
 
@@ -794,7 +812,15 @@ impl App {
             ui.vertical(|ui| {
                 ui.add_space(if wide { 8.0 } else { 0.0 });
                 ui.add(egui::Label::new(RichText::new(&p.title).size(if wide { 30.0 } else { 20.0 }).strong()).truncate());
-                let sub = if p.subtitle.is_empty() { format!("{} músicas", tracks.len()) } else { format!("{} • {} músicas", p.subtitle, tracks.len()) };
+                // O subtitulo das locais (e o de algumas da conta) ja traz a contagem.
+                let count = format!("{} {}", tracks.len(), if tracks.len() == 1 { "música" } else { "músicas" });
+                let sub = if p.subtitle.is_empty() {
+                    count
+                } else if p.subtitle.contains("músic") {
+                    p.subtitle.clone()
+                } else {
+                    format!("{} • {count}", p.subtitle)
+                };
                 ui.add(egui::Label::new(RichText::new(sub).color(DIM)).truncate());
                 let local = p.browse_id.strip_prefix(LOCAL_PREFIX).and_then(|id| self.library.get(id));
                 if let Some(local) = local.filter(|l| !l.description.is_empty()) {
@@ -1104,7 +1130,7 @@ impl eframe::App for App {
         if wide {
             egui::Panel::left("nav")
                 .resizable(false)
-                .exact_size(210.0)
+                .exact_size(sidebar::SIDEBAR_W)
                 .frame(egui::Frame::new().fill(BG).inner_margin(Margin::symmetric(8, 0)))
                 .show(ui, |ui| self.sidebar(ui));
         }

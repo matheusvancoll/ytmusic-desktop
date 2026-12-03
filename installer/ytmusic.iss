@@ -104,6 +104,7 @@ end;
 function NeedJsRuntime: Boolean;
 begin
   Result := HasWinget
+    and not FileExists(ExpandConstant('{localappdata}\ytmusic\deno.exe'))
     and (FileSearch('deno.exe', GetEnv('PATH')) = '')
     and (FileSearch('node.exe', GetEnv('PATH')) = '')
     and not WingetPackageHas('DenoLand.Deno', 'deno.exe');

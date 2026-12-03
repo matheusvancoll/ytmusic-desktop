@@ -41,7 +41,7 @@ Get-FileHash .\YTMusic-Setup-<versão>.exe -Algorithm SHA256
 
 > O instalador não tem assinatura digital. Por isso o Windows (SmartScreen) ou o antivírus podem avisar na primeira execução; é um falso positivo comum em programas novos. No SmartScreen, clique em **Mais informações** e depois em **Executar assim mesmo**.
 
-**Desinstalar:** Configurações do Windows → Aplicativos → **YT Music**. A desinstalação também apaga `%LOCALAPPDATA%\ytmusic` (sessão, volume e cache).
+**Desinstalar:** Configurações do Windows → Aplicativos → **YT Music**. A desinstalação também apaga `%LOCALAPPDATA%\ytmusic` (sessão, preferências, cache e **playlists locais**).
 
 **Atualizar:** abra o app, vá em **Configurações → Atualizações** e clique em **Verificar atualizações**. O app não verifica sozinho: só consulta o GitHub quando você pede e só instala se você aceitar. Também dá para baixar o instalador novo e executá-lo por cima da versão atual.
 

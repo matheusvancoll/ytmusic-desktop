@@ -53,12 +53,18 @@ Get-FileHash .\YTMusic-Setup-<versão>.exe -Algorithm SHA256
 - **Curtir de verdade**: o coração do player e o menu **⋯** de cada música curtem na sua conta do YouTube Music (a música entra em *Músicas que você curtiu*).
 - **Menu da música atual**: o **⋯** ao lado do que está tocando reúne criar mix, curtir, salvar na playlist e copiar o link.
 - **Playlists**: crie playlists locais, que ficam só neste PC e funcionam sem conta, ou salve músicas nas playlists da sua conta pelo menu **⋯ → Salvar na playlist**. A tela de nova playlist tem prévia da capa ao vivo, cores à escolha, descrição e, na conta, privacidade (privada, não listada ou pública).
-- **Playlists na barra lateral**: como no YouTube Music, a lista fica sempre à mão, com **Nova playlist** no topo e um botão de tocar ao passar o mouse.
+- **Playlists na barra lateral**: como no YouTube Music, a lista fica sempre à mão, com **Nova playlist** no topo e um botão de tocar ao passar o mouse. Arraste uma música até uma delas (local ou sua) para adicioná-la.
 - **Mix infinito**: toque em uma música e a fila continua sozinha com faixas parecidas.
 - **Controles completos**: anterior, play/pause, próxima, buscar no tempo, volume (lembrado entre sessões), repetir (fila ou faixa), aleatório e silenciar.
 - **Responsivo**: em janelas estreitas o menu lateral vira abas e o player se reorganiza em duas linhas.
 - **Leve**: interface em [egui](https://github.com/emilk/egui) com renderização por GPU, áudio decodificado em Rust puro. Sem `mpv` nem `ffmpeg`.
 - **Próxima faixa já pronta**: o app baixa a próxima música da fila enquanto a atual toca, então a troca é imediata.
+- **Teclas de mídia**: play/pause, próxima e anterior do teclado e do fone, com o painel de mídia do Windows (capa e título), mesmo minimizado.
+- **Mini-player flutuante** (desligado por padrão; ligue em **Configurações → Reprodução**): pelo botão de mini-player na barra superior, a janela principal é minimizada e um mini-player de vidro fica sobre todas as janelas (minimizar pelo Windows continua só minimizando). Dois formatos (completo, com aleatório/repetir/Mix, e compacto, só com os controles), arrastável, com botão de travar, esconder e fechar que aparecem no hover.
+- **A seguir / Relacionadas**: em janelas largas, painel à direita com a fila e as sugestões da música atual (um botão na barra superior mostra e esconde).
+- **Tentar novamente**: se uma música não tocar, o botão aparece no player. Sem saída de áudio (fone desconectado, por exemplo), o app fica na mesma faixa e mantém o arquivo já baixado.
+- **Atalhos de teclado**: Espaço, ←/→, Ctrl+←/→, ↑/↓, M, S, R, Ctrl+F (lista completa em Configurações > Geral).
+- **Português e inglês**: textos por chave em `locales/*.json` (segue o idioma do Windows; troque em Configurações > Geral).
 - **Automix** (desligado por padrão): mescla o fim de uma música com o início da próxima, com duração ajustável de 2 a 12 segundos. Só acontece quando a próxima já foi baixada e não vale com *repetir faixa*.
 - **Controles na barra de tarefas**: passe o mouse sobre o ícone do app e use anterior, play/pause e próxima direto na miniatura.
 - **Configurações**: janela própria com as páginas Conta, Reprodução, Atualizações e Geral.
@@ -87,7 +93,7 @@ Para usar o app, prefira o [instalador](#baixar-e-instalar). Esta seção é par
 
 - Windows 10 ou 11 com o **WebView2 Runtime** (já vem no Windows 11), usado só na janela de login.
 - [Rust](https://rustup.rs/) 1.85 ou mais novo (edição 2024), para compilar.
-- **yt-dlp**, que fornece o áudio:
+- **yt-dlp**, que fornece o áudio. Se faltar, o próprio app oferece baixar (botão **Baixar e instalar**) ou instale pelo winget:
 
   ```powershell
   winget install yt-dlp.yt-dlp
@@ -144,7 +150,7 @@ Se o Google bloquear o login na janela embutida, use **Importar cookie manualmen
 - O app **nunca vê sua senha**. O login acontece na página real do Google, dentro do WebView2, em um processo separado (`ytmusic-login.exe`) que só existe durante o login.
 - A sessão do WebView2 é descartável (modo incógnito). Nada do login fica no perfil dele.
 - O app guarda **somente os cookies da sessão**, criptografados com o **DPAPI do Windows**, em `%LOCALAPPDATA%\ytmusic\auth.bin`. Só o seu usuário do Windows consegue descriptografar.
-- Nada é enviado para servidores de terceiros. O app conversa apenas com o YouTube e o Google (as capas vêm dos servidores de imagem deles) e, **somente quando você clica em "Verificar atualizações"**, com o GitHub (para ler o último Release e baixar o instalador). Essa consulta é um pedido HTTP comum, sem identificador seu.
+- Nada é enviado para servidores de terceiros. O app conversa apenas com o YouTube e o Google (as capas vêm dos servidores de imagem deles) e, **somente quando você clica em "Verificar atualizações"**, com o GitHub (para ler o último Release e baixar o instalador). Essa consulta é um pedido HTTP comum, sem identificador seu. O GitHub também é consultado se você clicar em **Baixar e instalar** para obter o yt-dlp e o Deno (arquivos conferidos por SHA-256).
 - As atualizações **nunca são instaladas sozinhas**: o app só baixa o instalador depois que você aceita, e recusa o arquivo se o SHA-256 não bater com o publicado no Release.
 - **Desconectar** apaga o `auth.bin`.
 
@@ -158,6 +164,9 @@ Tudo em `%LOCALAPPDATA%\ytmusic\`:
 | --- | --- |
 | `auth.bin` | cookies da sessão, protegidos pelo DPAPI |
 | `volume` | último volume usado |
+| `prefs.json` | preferências (idioma, mini-player, painel) |
+| `playlists.json` | playlists locais |
+| `yt-dlp.exe`, `deno.exe` | componentes, só se baixados pelo app |
 | `automix` | automix ligado/desligado e a duração da mescla (sem o arquivo, fica desligado) |
 | `cache\` | áudios baixados (cerca de 4 MB por faixa), limpo automaticamente para caber no limite de **Configurações → Geral** (padrão: 128 MB) |
 | `cache_limit` | limite de tamanho do cache, em MB |
@@ -185,6 +194,10 @@ Estrutura do código:
 | `src/taskbar.rs` | botões de controle na miniatura da barra de tarefas |
 | `src/auth.rs` | credenciais: cookie, `SAPISIDHASH` e proteção via DPAPI |
 | `src/bin/login.rs` | janela de login em WebView2 (executável separado) |
+| `src/mini.rs` | mini-player flutuante (vidro, dois formatos) |
+| `src/media.rs` | teclas de mídia e painel de mídia do Windows (SMTC) |
+| `src/i18n.rs` | traduções por chave (`tr!("chave")`), arquivos em `locales/` |
+| `src/prefs.rs` | preferências (`prefs.json`) |
 | `installer/` | script do instalador (Inno Setup) e o `build.ps1` que o gera |
 
 ## Stack

@@ -1,7 +1,7 @@
 //! Menu lateral, como no YouTube Music: navegação, "Nova playlist" e a lista das suas
 //! playlists (locais e da conta), cada uma com um botão de tocar no hover.
 
-use super::playlists::local_as_playlist;
+use super::playlists::{accepts_tracks, local_as_playlist};
 use super::*;
 
 pub(super) const SIDEBAR_W: f32 = 240.0;
@@ -10,6 +10,8 @@ const ENTRY_H: f32 = 50.0;
 enum Picked {
     Open(Playlist),
     Play(Playlist),
+    /// Musica arrastada e solta sobre a playlist.
+    Drop(Playlist, Box<Track>),
 }
 
 impl App {
@@ -28,7 +30,7 @@ impl App {
                 Tab::Liked => NavIcon::Heart,
                 Tab::Playlists => NavIcon::List,
             };
-            if nav_item(ui, label, icon, viewing.is_none() && self.tab == tab) {
+            if nav_item(ui, tr!(label), icon, viewing.is_none() && self.tab == tab) {
                 self.switch_tab(tab, &ctx);
             }
         }
@@ -41,6 +43,13 @@ impl App {
             self.open_new_playlist(None);
         }
         ui.add_space(8.0);
+        if egui::DragAndDrop::has_payload_of_type::<Track>(&ctx) {
+            ui.horizontal(|ui| {
+                ui.add_space(14.0);
+                ui.add(egui::Label::new(RichText::new(tr!("playlists.drop_hint")).size(12.0).color(Color32::WHITE)).wrap());
+            });
+            ui.add_space(4.0);
+        }
 
         let mut list: Vec<Playlist> = self.library.playlists.iter().map(local_as_playlist).collect();
         if let (true, Some(account)) = (logged, &self.playlists) {
@@ -60,11 +69,11 @@ impl App {
                 }
             }
             let hint = if failed {
-                "Não carregou as playlists da conta."
+                tr!("playlists.account_failed")
             } else if loading {
-                "Carregando as da sua conta..."
+                tr!("playlists.account_loading")
             } else if list.is_empty() {
-                "Suas playlists aparecem aqui."
+                tr!("playlists.appear_here")
             } else {
                 ""
             };
@@ -79,7 +88,7 @@ impl App {
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     ui.add_space(14.0);
-                    retry = pill_button(ui, "Tentar de novo", false).clicked();
+                    retry = pill_button(ui, tr!("common.try_again"), false).clicked();
                 });
             }
         });
@@ -90,6 +99,7 @@ impl App {
         match picked {
             Some(Picked::Open(p)) => self.open_item(&ctx, p),
             Some(Picked::Play(p)) => self.play_playlist(&ctx, &p),
+            Some(Picked::Drop(p, track)) => self.add_to(&p, &track, &ctx),
             None => {}
         }
     }
@@ -104,7 +114,7 @@ impl App {
         if let Some(id) = p.browse_id.strip_prefix(LOCAL_PREFIX) {
             let tracks = self.library.get(id).map(|p| p.tracks.clone()).unwrap_or_default();
             if tracks.is_empty() {
-                self.set_info(ctx, "Essa playlist ainda está vazia.");
+                self.set_info(ctx, tr!("playlists.still_empty"));
             } else {
                 self.play_from(&tracks, 0, false, ctx);
             }
@@ -125,7 +135,7 @@ fn new_playlist_button(ui: &mut egui::Ui) -> bool {
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::click());
     let rect = rect.shrink2(vec2(8.0, 0.0));
     ui.painter().rect_filled(rect, 19.0, Color32::from_white_alpha(if resp.hovered() { 40 } else { 24 }));
-    let label = ui.painter().layout_no_wrap("Nova playlist".to_string(), FontId::proportional(14.0), Color32::WHITE);
+    let label = ui.painter().layout_no_wrap(tr!("playlists.new").to_string(), FontId::proportional(14.0), Color32::WHITE);
     let left = rect.center().x - (label.size().x + 22.0) / 2.0;
     let (c, stroke) = (pos2(left + 6.0, rect.center().y), Stroke::new(1.8, Color32::WHITE));
     ui.painter().line_segment([c + vec2(-6.0, 0.0), c + vec2(6.0, 0.0)], stroke);
@@ -144,10 +154,21 @@ fn entry(ui: &mut egui::Ui, p: &Playlist, selected: bool) -> Option<Picked> {
     let play_rect = Rect::from_center_size(pos2(rect.right() - 24.0, rect.center().y), Vec2::splat(30.0));
     let play = ui.interact(play_rect, resp.id.with("play"), Sense::click());
     let hovered = ui.rect_contains_pointer(rect);
-    if selected {
+    // Musica arrastada por cima: destaca so as playlists que podem recebe-la.
+    let accepts = accepts_tracks(p);
+    let target = accepts && resp.dnd_hover_payload::<Track>().is_some();
+    if target {
+        ui.painter().rect_filled(rect, 10.0, Color32::from_white_alpha(40));
+        ui.painter().rect_stroke(rect.shrink(1.0), 10.0, Stroke::new(1.5, ACCENT), egui::StrokeKind::Inside);
+    } else if selected {
         ui.painter().rect_filled(rect, 10.0, Color32::from_white_alpha(26));
     } else if hovered {
         ui.painter().rect_filled(rect, 10.0, Color32::from_white_alpha(12));
+    }
+    if accepts {
+        if let Some(track) = resp.dnd_release_payload::<Track>() {
+            return Some(Picked::Drop(p.clone(), Box::new((*track).clone())));
+        }
     }
 
     let text_w = rect.width() - 14.0 - if hovered { 46.0 } else { 10.0 };

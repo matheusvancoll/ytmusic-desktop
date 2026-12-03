@@ -51,10 +51,10 @@ impl App {
 
         let dismissed = modal(ctx, "new-playlist", if two_columns { 660.0 } else { 380.0 }, |ui| {
             let sub = match &draft.track {
-                Some(t) => format!("Ela já começa com “{}”.", t.title),
-                None => "Dê um nome, escolha onde salvar e comece a juntar músicas.".to_string(),
+                Some(t) => tr!("create.starts_with", title = t.title),
+                None => tr!("create.intro").to_string(),
             };
-            cancel |= header(ui, "Nova playlist", &sub);
+            cancel |= header(ui, tr!("playlists.new"), &sub);
             ui.add_space(20.0);
 
             if two_columns {
@@ -85,7 +85,7 @@ impl App {
 
             ui.add_space(22.0);
             let ready = !draft.name.trim().is_empty();
-            let (ok, back) = footer(ui, "Criar playlist", ready, Color32::WHITE, Color32::BLACK);
+            let (ok, back) = footer(ui, tr!("create.submit"), ready, Color32::WHITE, Color32::BLACK);
             confirm = (confirm || ok) && ready;
             cancel |= back;
         });
@@ -102,7 +102,7 @@ impl App {
         if draft.account {
             let privacy = draft.privacy;
             let videos: Vec<String> = draft.track.iter().map(|t| t.video_id.clone()).collect();
-            self.set_info(ctx, "Criando a playlist na sua conta...");
+            self.set_info(ctx, tr!("create.creating"));
             self.spawn(ctx, move |c| {
                 let r = c.create_playlist(&title, &description, privacy, &videos);
                 Msg::Created(title, r)
@@ -114,7 +114,7 @@ impl App {
         if let Some(track) = &draft.track {
             self.library.add_track(&id, track);
         }
-        self.set_info(ctx, &format!("Playlist “{title}” criada."));
+        self.set_info(ctx, &tr!("create.created", title = title));
         self.save_library();
         // Criada vazia: ja abre, para o usuario ver onde ela foi parar.
         if draft.track.is_none() {
@@ -137,15 +137,15 @@ fn cover_art(ui: &mut egui::Ui, draft: &Draft, size: f32) {
 fn cover_details(ui: &mut egui::Ui, draft: &mut Draft) {
 
     let name = draft.name.trim();
-    let (name, color) = if name.is_empty() { ("Sua playlist", Color32::from_gray(120)) } else { (name, Color32::WHITE) };
+    let (name, color) = if name.is_empty() { (tr!("create.placeholder_name"), Color32::from_gray(120)) } else { (name, Color32::WHITE) };
     ui.add(egui::Label::new(RichText::new(name).size(17.0).strong().color(color)).truncate());
     let n = usize::from(draft.track.is_some());
     let place = if draft.account { "YouTube Music" } else { "Local" };
-    ui.label(RichText::new(format!("{place} • {n} {}", if n == 1 { "música" } else { "músicas" })).size(12.5).color(DIM));
+    ui.label(RichText::new(format!("{place} • {}", song_count(n))).size(12.5).color(DIM));
     ui.add_space(6.0);
 
     if draft.account {
-        ui.add(egui::Label::new(RichText::new("Na conta, o YouTube monta a capa com as músicas.").size(12.0).color(DIM)).wrap());
+        ui.add(egui::Label::new(RichText::new(tr!("create.account_cover")).size(12.0).color(DIM)).wrap());
         return;
     }
     let (row, _) = ui.allocate_exact_size(vec2(SWATCH * PALETTES.len() as f32, SWATCH), Sense::hover());
@@ -167,22 +167,22 @@ fn cover_details(ui: &mut egui::Ui, draft: &mut Draft) {
 /// Campos do formulário. Devolve true se o usuário apertou Enter no nome.
 fn form(ui: &mut egui::Ui, draft: &mut Draft, logged: bool) -> bool {
     let accent = if draft.account { ACCENT } else { palette(draft.cover).1 };
-    let name = text_field(ui, &mut draft.name, Field { label: "Título", hint: "Ex.: Estrada de domingo", limit: TITLE_MAX, rows: 1, accent });
+    let name = text_field(ui, &mut draft.name, Field { label: tr!("playlists.field_title"), hint: tr!("create.name_hint"), limit: TITLE_MAX, rows: 1, accent });
     if std::mem::take(&mut draft.focus_name) {
         name.request_focus();
     }
     let enter = submitted(ui, &name);
     ui.add_space(4.0);
-    text_field(ui, &mut draft.description, Field { label: "Descrição", hint: "Opcional: o clima, a ocasião...", limit: DESCRIPTION_MAX, rows: 2, accent });
+    text_field(ui, &mut draft.description, Field { label: tr!("create.description"), hint: tr!("create.description_hint"), limit: DESCRIPTION_MAX, rows: 2, accent });
 
     ui.add_space(12.0);
-    section(ui, "ONDE SALVAR");
+    section(ui, tr!("create.where"));
     ui.horizontal(|ui| {
         let w = (ui.available_width() - ui.spacing().item_spacing.x) / 2.0;
-        if destination(ui, w, false, "Neste PC", "Funciona sem conta", !draft.account, true, accent) {
+        if destination(ui, w, false, tr!("create.this_pc"), tr!("create.no_account_needed"), !draft.account, true, accent) {
             draft.account = false;
         }
-        let sub = if logged { "Na sua conta" } else { "Conecte sua conta" };
+        let sub = if logged { tr!("create.in_your_account") } else { tr!("login.needed_title") };
         if destination(ui, w, true, "YouTube Music", sub, draft.account, logged, accent) {
             draft.account = true;
         }
@@ -190,12 +190,12 @@ fn form(ui: &mut egui::Ui, draft: &mut Draft, logged: bool) -> bool {
 
     if draft.account {
         ui.add_space(12.0);
-        section(ui, "PRIVACIDADE");
+        section(ui, tr!("create.privacy"));
         privacy_picker(ui, &mut draft.privacy);
         let about = match draft.privacy {
-            Privacy::Private => "Só você pode ver.",
-            Privacy::Unlisted => "Quem tiver o link pode ver.",
-            Privacy::Public => "Qualquer pessoa pode encontrar e ouvir.",
+            Privacy::Private => tr!("create.private_desc"),
+            Privacy::Unlisted => tr!("create.unlisted_desc"),
+            Privacy::Public => tr!("create.public_desc"),
         };
         ui.label(RichText::new(about).size(12.0).color(DIM));
     }
@@ -234,7 +234,7 @@ fn destination(ui: &mut egui::Ui, w: f32, youtube: bool, title: &str, sub: &str,
 
 /// Controle segmentado: Privada | Não listada | Pública.
 fn privacy_picker(ui: &mut egui::Ui, privacy: &mut Privacy) {
-    const OPTIONS: [(Privacy, &str); 3] = [(Privacy::Private, "Privada"), (Privacy::Unlisted, "Não listada"), (Privacy::Public, "Pública")];
+    const OPTIONS: [(Privacy, &str); 3] = [(Privacy::Private, "create.private"), (Privacy::Unlisted, "create.unlisted"), (Privacy::Public, "create.public")];
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::hover());
     ui.painter().rect_filled(rect, 19.0, Color32::from_white_alpha(10));
     let w = (rect.width() - 8.0) / OPTIONS.len() as f32;
@@ -248,7 +248,7 @@ fn privacy_picker(ui: &mut egui::Ui, privacy: &mut Privacy) {
             ui.painter().rect_filled(cell, 15.0, Color32::from_white_alpha(18));
         }
         let color = if selected { Color32::BLACK } else { Color32::from_gray(220) };
-        ui.painter().text(cell.center(), Align2::CENTER_CENTER, label, FontId::proportional(13.0), color);
+        ui.painter().text(cell.center(), Align2::CENTER_CENTER, tr!(label), FontId::proportional(13.0), color);
         if resp.clicked() {
             *privacy = value;
         }

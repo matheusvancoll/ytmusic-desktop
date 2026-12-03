@@ -48,7 +48,7 @@ impl Library {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Library::default(), None),
             Err(e) => {
-                return (blocked(), Some(format!("Não foi possível ler as playlists deste PC ({e}). Feche e abra o app para tentar de novo.")));
+                return (blocked(), Some(crate::tr!("library.unreadable", error = e)));
             }
         };
         if let Ok(library) = serde_json::from_slice(&bytes) {
@@ -56,8 +56,8 @@ impl Library {
         }
         let name = format!("playlists-danificado-{}.json", util::unix_millis());
         match std::fs::copy(path, path.with_file_name(&name)) {
-            Ok(_) => (Library::default(), Some(format!("O arquivo de playlists está danificado. Uma cópia foi guardada como {name}, na mesma pasta."))),
-            Err(e) => (blocked(), Some(format!("O arquivo de playlists está danificado e não pôde ser copiado ({e}). Nada será salvo por cima dele."))),
+            Ok(_) => (Library::default(), Some(crate::tr!("library.damaged_copied", name = name))),
+            Err(e) => (blocked(), Some(crate::tr!("library.damaged_blocked", error = e))),
         }
     }
 
@@ -68,9 +68,9 @@ impl Library {
     /// Grava em arquivo temporario e renomeia, para um crash no meio nao corromper a lista.
     fn save_to(&self, path: &Path) -> Result<(), String> {
         if self.read_only {
-            return Err("As playlists não foram salvas: o arquivo atual não pôde ser lido. Feche e abra o app.".into());
+            return Err(crate::tr!("library.not_saved").into());
         }
-        let fail = |e: std::io::Error| format!("Não foi possível salvar as playlists: {e}");
+        let fail = |e: std::io::Error| crate::tr!("library.save_failed", error = e);
         let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
         let tmp = path.with_extension("json.tmp");
         let mut out = std::fs::File::create(&tmp).map_err(fail)?;

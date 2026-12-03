@@ -108,7 +108,7 @@ pub(super) fn footer(ui: &mut egui::Ui, action: &str, enabled: bool, fill: Color
     ui.allocate_ui_with_layout(vec2(ui.available_width(), 40.0), Layout::right_to_left(Align::Center), |ui| {
         let main = egui::Button::new(RichText::new(action).color(text).strong().size(14.5)).fill(fill).corner_radius(20.0).min_size(vec2(130.0, 40.0));
         ok = ui.add_enabled(enabled, main).clicked();
-        let back = egui::Button::new(RichText::new("Cancelar").strong().size(14.5)).fill(Color32::TRANSPARENT).corner_radius(20.0).min_size(vec2(100.0, 40.0));
+        let back = egui::Button::new(RichText::new(tr!("common.cancel")).strong().size(14.5)).fill(Color32::TRANSPARENT).corner_radius(20.0).min_size(vec2(100.0, 40.0));
         cancel = ui.add(back).clicked();
     });
     (ok, cancel)

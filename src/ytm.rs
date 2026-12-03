@@ -97,7 +97,6 @@ pub struct Client {
     agent: ureq::Agent,
 }
 
-const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36";
 const SONGS_FILTER: &str = "EgWKAQIIAWoMEA4QChADEAQQCRAF";
 
 impl Client {
@@ -128,7 +127,7 @@ impl Client {
         let mut req = self
             .agent
             .post(&url)
-            .header("User-Agent", UA)
+            .header("User-Agent", util::browser_ua())
             .header("Origin", ORIGIN)
             .header("X-Goog-AuthUser", "0")
             .header("Accept-Language", "pt-BR,pt;q=0.9,en;q=0.8");
@@ -264,7 +263,7 @@ impl Client {
                 .filter_map(|job| job.join().ok())
                 .filter_map(|(seed, found)| {
                     let items: Vec<HomeItem> = found.ok()?.into_iter().take(15).map(HomeItem::Song).collect();
-                    (items.len() >= 4).then(|| Shelf { strapline: "SUGESTÕES PARA COMEÇAR".into(), title: seed.to_string(), items })
+                    (items.len() >= 4).then(|| Shelf { strapline: crate::tr!("home.starter_strapline").into(), title: seed.to_string(), items })
                 })
                 .collect()
         })
@@ -307,11 +306,11 @@ impl Client {
         resp.get("playlistId")
             .and_then(Value::as_str)
             .map(str::to_string)
-            .ok_or_else(|| "O YouTube Music não confirmou a criação da playlist.".to_string())
+            .ok_or_else(|| crate::tr!("create.not_confirmed").to_string())
     }
 
     fn need_login(&self) -> Result<(), String> {
-        if self.is_logged_in() { Ok(()) } else { Err("Conecte sua conta do YouTube para fazer isso.".to_string()) }
+        if self.is_logged_in() { Ok(()) } else { Err(crate::tr!("account.need_login").to_string()) }
     }
 
     /// Nome da conta conectada, se a API devolver.
@@ -334,7 +333,7 @@ fn check_edit(resp: &Value) -> Result<(), String> {
         return Err(msg.to_string());
     }
     match resp.get("status").and_then(Value::as_str) {
-        Some(s) if !s.contains("SUCCEEDED") => Err(format!("O YouTube Music recusou a alteração ({s}).")),
+        Some(s) if !s.contains("SUCCEEDED") => Err(crate::tr!("youtube.edit_refused", status = s)),
         _ => Ok(()),
     }
 }
@@ -342,9 +341,9 @@ fn check_edit(resp: &Value) -> Result<(), String> {
 fn friendly(e: &ureq::Error) -> String {
     match e {
         ureq::Error::StatusCode(401) | ureq::Error::StatusCode(403) => {
-            "Sessao expirada: conecte a conta de novo.".to_string()
+            crate::tr!("account.session_expired").to_string()
         }
-        other => format!("Falha de rede: {other}"),
+        other => crate::tr!("account.network_error", error = other),
     }
 }
 

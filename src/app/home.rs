@@ -13,9 +13,9 @@ impl App {
 
         ui.add_space(8.0);
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Início").size(if wide { 28.0 } else { 22.0 }).strong());
+            ui.label(RichText::new(tr!("nav.home")).size(if wide { 28.0 } else { 22.0 }).strong());
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if pill_button(ui, if logged { "Atualizar" } else { "Outras sugestões" }, false).clicked() {
+                if pill_button(ui, if logged { tr!("home.refresh") } else { tr!("home.other_suggestions") }, false).clicked() {
                     self.home = None;
                     self.ensure_home(&ctx);
                 }
@@ -27,8 +27,8 @@ impl App {
             egui::Frame::new().fill(Color32::from_gray(0x1c)).corner_radius(10.0).inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("Sugestões aleatórias. Conecte sua conta para ver recomendações só suas e curtir músicas.").color(DIM));
-                    if pill_button(ui, "Conectar conta", true).clicked() {
+                    ui.label(RichText::new(tr!("home.random_note")).color(DIM));
+                    if pill_button(ui, tr!("home.connect"), true).clicked() {
                         self.connect_account(&ctx);
                     }
                 });
@@ -36,12 +36,12 @@ impl App {
         }
 
         let Some(shelves) = self.home.clone() else {
-            return empty_state(ui, "Carregando...", "");
+            return empty_state(ui, tr!("common.loading"), "");
         };
         if shelves.is_empty() {
-            empty_state(ui, "Não foi possível carregar as sugestões", "Confira a conexão e tente de novo.");
+            empty_state(ui, tr!("home.failed_title"), tr!("common.check_connection"));
             ui.vertical_centered(|ui| {
-                if pill_button(ui, "Tentar de novo", true).clicked() {
+                if pill_button(ui, tr!("common.try_again"), true).clicked() {
                     self.home = None;
                     self.ensure_home(&ctx);
                 }

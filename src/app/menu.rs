@@ -24,22 +24,22 @@ enum Choice {
 impl App {
     pub(super) fn current_track_menu(&mut self, ui: &mut egui::Ui, track: &Track) {
         let liked = self.liked_ids.contains(&track.video_id);
-        let btn = icon_button_color(ui, Icon::More, 34.0, Color32::from_gray(225)).on_hover_text("Mais opções");
+        let btn = icon_button_color(ui, Icon::More, 34.0, Color32::from_gray(225)).on_hover_text(tr!("menu.more"));
         let mut choice = None;
         // A barra fica no rodapé: o menu abre para cima.
         egui::Popup::menu(&btn).align(egui::RectAlign::TOP).show(|ui| {
             ui.set_width(MENU_W);
             ui.spacing_mut().item_spacing.y = 0.0;
-            if menu_item(ui, Glyph::Mix, "Criar mix") {
+            if menu_item(ui, Glyph::Mix, tr!("menu.create_mix")) {
                 choice = Some(Choice::Mix);
             }
-            if menu_item(ui, Glyph::Like, if liked { "Remover das curtidas" } else { "Curtir" }) {
+            if menu_item(ui, Glyph::Like, if liked { tr!("liked.remove") } else { tr!("liked.like") }) {
                 choice = Some(Choice::ToggleLike);
             }
-            if menu_item(ui, Glyph::Save, "Salvar na playlist") {
+            if menu_item(ui, Glyph::Save, tr!("playlists.save_to")) {
                 choice = Some(Choice::AddToPlaylist);
             }
-            if menu_item(ui, Glyph::Copy, "Copiar link") {
+            if menu_item(ui, Glyph::Copy, tr!("menu.copy_link")) {
                 choice = Some(Choice::CopyLink);
             }
         });
@@ -51,7 +51,7 @@ impl App {
             Some(Choice::AddToPlaylist) => self.open_add_to(track.clone(), &ctx),
             Some(Choice::CopyLink) => {
                 ctx.copy_text(format!("https://music.youtube.com/watch?v={}", track.video_id));
-                self.set_info(&ctx, "Link copiado.");
+                self.set_info(&ctx, tr!("menu.link_copied"));
             }
             None => {}
         }

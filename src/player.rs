@@ -30,6 +30,10 @@ pub struct PlayerState {
     pub volume: f32,
     /// A faixa acabou (ou falhou) e a UI deve avancar a fila. A UI zera.
     pub finished: bool,
+    /// Em `Loading`: a faixa ainda nao esta no cache e o yt-dlp esta baixando.
+    pub downloading: bool,
+    /// Em `Error`: foi a saida de audio, nao a faixa. A UI nao deve pular a fila.
+    pub no_output: bool,
     /// O automix ja comecou a proxima faixa sozinho: a UI so avanca a fila, sem
     /// mandar tocar de novo. A UI zera.
     pub advanced: bool,
@@ -63,10 +67,13 @@ impl Player {
             duration: Duration::ZERO,
             volume: load_volume(),
             finished: false,
+            downloading: false,
+            no_output: false,
             advanced: false,
         }));
         let (tx, rx) = channel();
         let (worker_state, worker_tx, worker_ctx) = (state.clone(), tx.clone(), ctx.clone());
+        clear_leftovers(); // antes de qualquer download desta sessao
         std::thread::Builder::new()
             .name("audio".into())
             .spawn(move || worker(rx, worker_tx, worker_state, worker_ctx))
@@ -165,6 +172,8 @@ fn worker(rx: Receiver<Cmd>, tx: Sender<Cmd>, state: Arc<Mutex<PlayerState>>, ct
     let mut sink: Option<rodio::MixerDeviceSink> = None;
     let mut player: Option<rodio::Player> = None;
     let mut token: u64 = 0;
+    // A faixa pedida ja foi baixada de novo por estar corrompida (uma vez por pedido).
+    let mut retried = false;
     let mut fade: Option<Fade> = None;
     let mut crossfade_secs: u32 = 0;
     let mut next: Option<Track> = None;
@@ -175,6 +184,7 @@ fn worker(rx: Receiver<Cmd>, tx: Sender<Cmd>, state: Arc<Mutex<PlayerState>>, ct
         match rx.recv_timeout(tick) {
             Ok(Cmd::Play(track)) => {
                 token += 1;
+                retried = false;
                 if let Some(f) = fade.take() {
                     f.out.stop();
                 }
@@ -188,16 +198,10 @@ fn worker(rx: Receiver<Cmd>, tx: Sender<Cmd>, state: Arc<Mutex<PlayerState>>, ct
                     s.duration = Duration::from_secs(track.duration_secs as u64);
                     s.current = Some(track.clone());
                     s.finished = false;
+                    s.downloading = cached_file(&track.video_id).is_none();
+                    s.no_output = false;
                 }
-                let (my_token, tx2, ctx2) = (token, tx.clone(), ctx.clone());
-                std::thread::spawn(move || {
-                    let cmd = match ensure_downloaded(&track.video_id) {
-                        Ok(path) => Cmd::Ready { token: my_token, path },
-                        Err(message) => Cmd::Failed { token: my_token, message },
-                    };
-                    let _ = tx2.send(cmd);
-                    ctx2.request_repaint();
-                });
+                download(track.video_id, token, &tx, &ctx);
             }
             Ok(Cmd::Ready { token: t, path }) if t == token => match start(&path, &mut sink, &state, 1.0) {
                 Ok((p, total)) => {
@@ -208,7 +212,28 @@ fn worker(rx: Receiver<Cmd>, tx: Sender<Cmd>, state: Arc<Mutex<PlayerState>>, ct
                     }
                     s.status = Status::Playing;
                 }
-                Err(message) => fail(&state, message),
+                // Sem saida de audio o arquivo esta bom: guarda, e fica na faixa para a
+                // pessoa tentar de novo (pular a fila falharia do mesmo jeito).
+                Err(StartError::Device(message)) => {
+                    state.lock().unwrap().no_output = true;
+                    fail(&state, message);
+                    ctx.request_repaint();
+                }
+                Err(StartError::File(message)) => fail(&state, message),
+                // Arquivo do cache corrompido (ex.: download antigo interrompido):
+                // apaga e baixa de novo, uma vez so.
+                Err(StartError::Corrupt(message)) => {
+                    let _ = std::fs::remove_file(&path);
+                    let id = state.lock().unwrap().current.as_ref().map(|t| t.video_id.clone());
+                    match id {
+                        Some(id) if !retried => {
+                            retried = true;
+                            state.lock().unwrap().downloading = true;
+                            download(id, token, &tx, &ctx);
+                        }
+                        _ => fail(&state, message),
+                    }
+                }
             },
             Ok(Cmd::Failed { token: t, message }) if t == token => fail(&state, message),
             Ok(Cmd::Ready { .. }) | Ok(Cmd::Failed { .. }) => {} // resposta de uma faixa antiga
@@ -323,6 +348,29 @@ fn fail(state: &Arc<Mutex<PlayerState>>, message: String) {
     s.finished = true;
 }
 
+/// Baixa `id` em outro thread e devolve o resultado ao worker.
+fn download(id: String, token: u64, tx: &Sender<Cmd>, ctx: &eframe::egui::Context) {
+    let (tx, ctx) = (tx.clone(), ctx.clone());
+    std::thread::spawn(move || {
+        let cmd = match ensure_downloaded(&id) {
+            Ok(path) => Cmd::Ready { token, path },
+            Err(message) => Cmd::Failed { token, message },
+        };
+        let _ = tx.send(cmd);
+        ctx.request_repaint();
+    });
+}
+
+/// Por que a faixa nao comecou. So `Corrupt` justifica apagar o arquivo do cache.
+enum StartError {
+    /// Saida de audio indisponivel (fone desconectado, por exemplo).
+    Device(String),
+    /// O arquivo nao pode ser aberto (sumiu, em uso...).
+    File(String),
+    /// O arquivo abriu mas nao decodifica.
+    Corrupt(String),
+}
+
 /// Abre o dispositivo e comeca a tocar `path` com ganho inicial `gain` (0 = mudo,
 /// para a mescla subir do zero sem estalo). Devolve o player e a duracao real, se conhecida.
 fn start(
@@ -330,12 +378,13 @@ fn start(
     sink: &mut Option<rodio::MixerDeviceSink>,
     state: &Arc<Mutex<PlayerState>>,
     gain: f32,
-) -> Result<(rodio::Player, Option<Duration>), String> {
+) -> Result<(rodio::Player, Option<Duration>), StartError> {
     // Reabre o dispositivo a cada faixa: sobrevive a troca de fone/saida.
-    let mut device = DeviceSinkBuilder::open_default_sink().map_err(|e| format!("audio: {e}"))?;
+    let mut device = DeviceSinkBuilder::open_default_sink()
+        .map_err(|e| StartError::Device(crate::tr!("player.no_audio_device", error = e)))?;
     device.log_on_drop(false);
-    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
-    let decoder = Decoder::try_from(file).map_err(|e| format!("formato nao suportado: {e}"))?;
+    let file = std::fs::File::open(path).map_err(|e| StartError::File(e.to_string()))?;
+    let decoder = Decoder::try_from(file).map_err(|e| StartError::Corrupt(crate::tr!("player.bad_format", error = e)))?;
     let total = decoder.total_duration();
     let player = rodio::Player::connect_new(device.mixer());
     let volume = state.lock().unwrap().volume;
@@ -357,10 +406,7 @@ fn cached_file(id: &str) -> Option<PathBuf> {
         .ok()?
         .flatten()
         .map(|e| e.path())
-        .find(|p| {
-            p.file_stem().and_then(|s| s.to_str()) == Some(id)
-                && p.extension().is_some_and(|e| e != "part" && e != "ytdl")
-        })
+        .find(|p| is_final_audio(p, id))
 }
 
 fn which(name: &str) -> Option<PathBuf> {
@@ -398,9 +444,11 @@ pub fn find_ytdlp() -> Option<PathBuf> {
     which("yt-dlp")
 }
 
-/// Argumento `--js-runtimes` para o yt-dlp: Deno (inclusive o do winget) ou Node.
-fn js_runtime_arg() -> Option<String> {
-    if let Some(p) = which("deno").or_else(|| winget_package_exe("DenoLand.Deno_", "deno.exe")) {
+/// Argumento `--js-runtimes` para o yt-dlp: Deno (o baixado pelo app, o do PATH ou o
+/// do winget) ou Node.
+pub(crate) fn js_runtime_arg() -> Option<String> {
+    let own = Some(util::data_dir().join("deno.exe")).filter(|p| p.is_file());
+    if let Some(p) = own.or_else(|| which("deno")).or_else(|| winget_package_exe("DenoLand.Deno_", "deno.exe")) {
         return Some(format!("deno:{}", p.display()));
     }
     which("node").map(|p| format!("node:{}", p.display()))
@@ -418,33 +466,88 @@ fn ensure_downloaded(id: &str) -> Result<PathBuf, String> {
         return Ok(p); // outro thread terminou enquanto esperavamos
     }
 
-    let ytdlp = find_ytdlp().ok_or("yt-dlp nao encontrado. Instale com: winget install yt-dlp.yt-dlp")?;
+    let ytdlp = find_ytdlp().ok_or_else(|| crate::tr!("player.ytdlp_missing").to_string())?;
+    // Baixa numa pasta temporaria e so move para o cache quando o yt-dlp termina
+    // (inclusive o conserto do container pelo ffmpeg). Antes o arquivo parcial ja
+    // aparecia no cache com o nome final, e tocar a faixa durante o download dava
+    // "formato nao suportado".
+    let staging = staging_dir();
+    clear_staging(id);
     let mut cmd = Command::new(ytdlp);
-    cmd.args(["-f", "bestaudio[ext=m4a]/140"])
-        .args(["--no-playlist", "--no-warnings", "--no-progress", "--no-part", "--no-mtime", "-q"])
+    cmd.args(["-f", "bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/140"])
+        .args(["--no-playlist", "--no-warnings", "--no-progress", "--no-mtime", "-q"])
         .arg("-o")
-        .arg(util::cache_dir().join("%(id)s.%(ext)s"));
+        .arg(staging.join("%(id)s.%(ext)s"));
     // Versoes recentes do yt-dlp precisam de um runtime JS para o YouTube.
     if let Some(rt) = js_runtime_arg() {
         cmd.args(["--js-runtimes", &rt]);
     }
     cmd.arg(format!("https://music.youtube.com/watch?v={id}"));
     hide_console(&mut cmd);
-    let out = cmd.output().map_err(|e| format!("falha ao executar yt-dlp: {e}"))?;
+    let out = cmd.output().map_err(|e| crate::tr!("player.ytdlp_failed", error = e))?;
     if !out.status.success() {
+        clear_staging(id);
         let err = String::from_utf8_lossy(&out.stderr);
-        let last = err.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("erro desconhecido");
+        let last = err.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or(crate::tr!("player.unknown_error"));
         return Err(format!("yt-dlp: {}", last.trim()));
     }
-    let path = cached_file(id).ok_or_else(|| "o yt-dlp nao gerou arquivo de audio".to_string())?;
+    let done = std::fs::read_dir(&staging)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| is_final_audio(p, id))
+        .ok_or_else(|| crate::tr!("player.no_file").to_string())?;
+    let dest = util::cache_dir().join(done.file_name().unwrap_or_default());
+    std::fs::rename(&done, &dest).map_err(|e| format!("cache: {e}"))?;
+    clear_staging(id);
     trim_cache(load_cache_limit_mb()); // o limite vale tambem durante o uso, nao so ao abrir
-    Ok(path)
+    Ok(dest)
 }
 
 /// Marca o arquivo como usado agora: a limpeza apaga primeiro o que nao toca ha mais tempo.
 fn touch(path: &Path) {
     if let Ok(file) = std::fs::File::options().write(true).open(path) {
         let _ = file.set_modified(SystemTime::now());
+    }
+}
+
+/// `<cache>/tmp`: downloads em andamento.
+fn staging_dir() -> PathBuf {
+    let dir = util::cache_dir().join("tmp");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+/// `<id>.<ext>` final (nao `.part`, `.ytdl`, `.temp.m4a` etc.).
+fn is_final_audio(p: &Path, id: &str) -> bool {
+    p.is_file()
+        && p.file_stem().and_then(|s| s.to_str()) == Some(id)
+        && p.extension().is_some_and(|e| e != "part" && e != "ytdl")
+}
+
+/// Apaga restos de um download anterior desta faixa.
+fn clear_staging(id: &str) {
+    let Ok(rd) = std::fs::read_dir(staging_dir()) else { return };
+    for e in rd.flatten() {
+        if e.file_name().to_string_lossy().starts_with(&format!("{id}.")) {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
+/// So na abertura do app (nenhum download em andamento): apaga downloads
+/// interrompidos de sessoes anteriores, inclusive os restos do formato antigo
+/// (arquivo parcial gravado direto no cache).
+fn clear_leftovers() {
+    let _ = std::fs::remove_dir_all(util::cache_dir().join("tmp"));
+    let Ok(rd) = std::fs::read_dir(util::cache_dir()) else { return };
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        if name.contains(".temp.") || name.ends_with(".part") || name.ends_with(".ytdl") {
+            let _ = std::fs::remove_file(e.path());
+        }
     }
 }
 
@@ -463,13 +566,14 @@ pub fn trim_cache(limite_mb: u64) {
 }
 
 /// Os `CACHE_KEEP` arquivos usados por ultimo (faixa atual e proxima) nunca sao
-/// apagados, mesmo que sozinhos excedam o limite.
+/// apagados, mesmo que sozinhos excedam o limite. Pastas (como `tmp`, dos
+/// downloads em andamento) ficam de fora.
 fn trim_dir(dir: &Path, limite: u64) {
     let Ok(rd) = std::fs::read_dir(dir) else { return };
     let mut files: Vec<_> = rd
         .flatten()
         .filter_map(|e| {
-            let m = e.metadata().ok()?;
+            let m = e.metadata().ok().filter(|m| m.is_file())?;
             Some((m.modified().ok()?, m.len(), e.path()))
         })
         .collect();
@@ -498,7 +602,7 @@ mod tests {
     #[test]
     fn trim_removes_least_recently_used_and_keeps_current_and_next() {
         let dir = std::env::temp_dir().join(format!("ytmusic-trim-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(dir.join("tmp")).unwrap(); // pasta nao conta nem ocupa vaga
         for (name, age) in [("a", 0), ("b", 10), ("c", 20), ("d", 30)] {
             let path = dir.join(name);
             std::fs::write(&path, [0u8; 100]).unwrap();

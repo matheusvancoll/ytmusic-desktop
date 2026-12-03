@@ -17,11 +17,10 @@ pub(super) enum Dialog {
 
 /// Uma playlist local na forma que a UI usa para as da conta (`browse_id` com prefixo `local:`).
 pub(super) fn local_as_playlist(p: &LocalPlaylist) -> Playlist {
-    let n = p.tracks.len();
     Playlist {
         browse_id: format!("{LOCAL_PREFIX}{}", p.id),
         title: p.name.clone(),
-        subtitle: format!("Local • {n} {}", if n == 1 { "música" } else { "músicas" }),
+        subtitle: format!("Local • {}", song_count(p.tracks.len())),
         // Cor escolhida na criacao; sem ela, a capa da primeira musica.
         thumb: match p.cover {
             Some(n) => cover_thumb(n),
@@ -36,13 +35,18 @@ fn editable_account_playlist(p: &Playlist) -> bool {
     p.browse_id.starts_with("VLPL")
 }
 
+/// A playlist aceita receber faixas (arrastadas ou pelo menu): locais e as suas da conta.
+pub(super) fn accepts_tracks(p: &Playlist) -> bool {
+    p.browse_id.starts_with(LOCAL_PREFIX) || editable_account_playlist(p)
+}
+
 impl App {
     // ------------------------------------------------------------------ curtidas
 
     /// Curtir/descurtir na conta. Atualiza a tela na hora e desfaz se a API recusar.
     pub(super) fn toggle_like(&mut self, track: &Track, ctx: &egui::Context) {
         if !self.client.is_logged_in() {
-            self.notice = Some("Conecte sua conta do YouTube para curtir músicas.".into());
+            self.notice = Some(tr!("liked.need_login").into());
             return;
         }
         let liked = !self.liked_ids.contains(&track.video_id);
@@ -100,23 +104,31 @@ impl App {
         }
     }
 
+    /// Poe a faixa na playlist `p`, local ou da conta.
+    pub(super) fn add_to(&mut self, p: &Playlist, track: &Track, ctx: &egui::Context) {
+        match p.browse_id.strip_prefix(LOCAL_PREFIX) {
+            Some(id) => self.add_to_local(id, track, ctx),
+            None => self.add_to_account(p, track, ctx),
+        }
+    }
+
     fn add_to_local(&mut self, id: &str, track: &Track, ctx: &egui::Context) {
         let name = self.library.get(id).map(|p| p.name.clone()).unwrap_or_default();
         if self.library.add_track(id, track) {
             self.save_library();
             self.refresh_open_local();
-            self.set_info(ctx, &format!("Adicionada a “{name}”."));
+            self.set_info(ctx, &tr!("playlists.added", title = name));
         } else {
-            self.set_info(ctx, &format!("Essa música já está em “{name}”."));
+            self.set_info(ctx, &tr!("playlists.already_in", title = name));
         }
     }
 
     fn add_to_account(&mut self, p: &Playlist, track: &Track, ctx: &egui::Context) {
         let playlist_id = p.browse_id.strip_prefix("VL").unwrap_or(&p.browse_id).to_string();
-        let (name, video_id) = (p.title.clone(), track.video_id.clone());
+        let (target, video_id) = (p.clone(), track.video_id.clone());
         self.spawn(ctx, move |c| {
             let r = c.add_to_playlist(&playlist_id, &video_id);
-            Msg::Added(name, r)
+            Msg::Added(target, r)
         });
     }
 
@@ -137,27 +149,27 @@ impl App {
         }
 
         let sub = match (logged, account_loaded) {
-            (true, true) => format!("{} no total, locais e da sua conta", list.len()),
-            (true, false) if self.playlists_failed => "Não foi possível carregar as da sua conta".to_string(),
-            (true, false) => "Carregando as da sua conta...".to_string(),
-            (false, _) => format!("{} neste computador", list.len()),
+            (true, true) => tr!("playlists.total", n = list.len()),
+            (true, false) if self.playlists_failed => tr!("playlists.account_failed").to_string(),
+            (true, false) => tr!("playlists.account_loading").to_string(),
+            (false, _) => tr!("playlists.on_this_pc", n = list.len()),
         };
-        page_header(ui, "Playlists", &sub, wide, false);
+        page_header(ui, tr!("playlists.title"), &sub, wide, false);
         ui.horizontal(|ui| {
-            if pill_button(ui, "+  Nova playlist", false).clicked() {
+            if pill_button(ui, &format!("+  {}", tr!("playlists.new")), false).clicked() {
                 self.open_new_playlist(None);
             }
-            if logged && self.playlists_failed && pill_button(ui, "Tentar de novo", false).clicked() {
+            if logged && self.playlists_failed && pill_button(ui, tr!("common.try_again"), false).clicked() {
                 self.retry_account(&ui.ctx().clone());
             }
             if !logged {
-                ui.label(RichText::new("Conecte sua conta para ver também as playlists do YouTube Music.").color(DIM));
+                ui.label(RichText::new(tr!("playlists.connect_to_see")).color(DIM));
             }
         });
         ui.add_space(12.0);
 
         if list.is_empty() {
-            empty_state(ui, "Nenhuma playlist", "Crie uma playlist ou use o menu ⋯ ao lado de uma música.");
+            empty_state(ui, tr!("playlists.empty_title"), tr!("playlists.empty_body"));
         } else {
             self.playlist_grid(ui, &list);
         }
@@ -182,9 +194,9 @@ impl App {
     fn rename_dialog(&mut self, ctx: &egui::Context, id: &str, name: &mut String, focus: &mut bool) -> bool {
         let (mut confirm, mut cancel) = (false, false);
         let dismissed = modal(ctx, "rename", 400.0, |ui| {
-            cancel |= header(ui, "Renomear playlist", "");
+            cancel |= header(ui, tr!("playlists.rename_title"), "");
             ui.add_space(16.0);
-            let field = text_field(ui, name, Field { label: "Título", hint: "Novo nome", limit: 150, rows: 1, accent: ACCENT });
+            let field = text_field(ui, name, Field { label: tr!("playlists.field_title"), hint: tr!("playlists.new_name"), limit: 150, rows: 1, accent: ACCENT });
             // Foco so na abertura: pedi-lo de novo apagaria o "perdeu o foco" do Enter.
             if std::mem::take(focus) {
                 field.request_focus();
@@ -192,7 +204,7 @@ impl App {
             let enter = submitted(ui, &field);
             ui.add_space(20.0);
             let ready = !name.trim().is_empty();
-            let (ok, back) = footer(ui, "Salvar", ready, Color32::WHITE, Color32::BLACK);
+            let (ok, back) = footer(ui, tr!("common.save"), ready, Color32::WHITE, Color32::BLACK);
             confirm = (ok || enter) && ready;
             cancel |= back;
         });
@@ -208,12 +220,12 @@ impl App {
         let name = self.library.get(id).map(|p| p.name.clone()).unwrap_or_default();
         let (mut confirm, mut cancel) = (false, false);
         let dismissed = modal(ctx, "delete", 400.0, |ui| {
-            cancel |= header(ui, "Excluir playlist?", "");
+            cancel |= header(ui, tr!("playlists.delete_title"), "");
             ui.add_space(8.0);
-            let text = format!("“{name}” sai deste computador. As músicas continuam no YouTube Music.");
+            let text = tr!("playlists.delete_body", title = name);
             ui.add(egui::Label::new(RichText::new(text).color(DIM)).wrap());
             ui.add_space(20.0);
-            let (ok, back) = footer(ui, "Excluir", true, YT_RED, Color32::WHITE);
+            let (ok, back) = footer(ui, tr!("common.delete"), true, YT_RED, Color32::WHITE);
             confirm = ok;
             cancel |= back;
         });
@@ -240,15 +252,15 @@ impl App {
         let (mut create, mut cancel) = (false, false);
 
         let dismissed = modal(ctx, "add-to", 420.0, |ui| {
-            cancel |= header(ui, "Salvar na playlist", &format!("{} • {}", track.title, track.artists));
+            cancel |= header(ui, tr!("playlists.save_to"), &format!("{} • {}", track.title, track.artists));
             ui.add_space(14.0);
-            create = playlist_choice(ui, None, "Nova playlist", "Criar com esta música", false);
+            create = playlist_choice(ui, None, tr!("playlists.new"), tr!("playlists.create_with_song"), false);
             egui::ScrollArea::vertical().max_height(280.0).auto_shrink([false, true]).show(ui, |ui| {
                 if !locals.is_empty() {
                     ui.add_space(10.0);
-                    section(ui, "NESTE COMPUTADOR");
+                    section(ui, tr!("playlists.section_local"));
                     for (id, p, has) in &locals {
-                        let sub = if *has { "Esta música já está aqui" } else { p.subtitle.as_str() };
+                        let sub = if *has { tr!("playlists.song_already_here") } else { p.subtitle.as_str() };
                         if playlist_choice(ui, Some(&p.thumb), &p.title, sub, *has) {
                             to_local = Some(id.clone());
                         }
@@ -256,14 +268,14 @@ impl App {
                 }
                 if logged {
                     ui.add_space(10.0);
-                    section(ui, "NA SUA CONTA DO YOUTUBE MUSIC");
+                    section(ui, tr!("playlists.section_account"));
                     match &account {
                         None => {
-                            let text = if failed { "Não foi possível carregar agora." } else { "Carregando..." };
+                            let text = if failed { tr!("playlists.cannot_load_now") } else { tr!("common.loading") };
                             ui.label(RichText::new(text).color(DIM));
                         }
                         Some(list) if list.is_empty() => {
-                            ui.label(RichText::new("Nenhuma playlist sua ainda.").color(DIM));
+                            ui.label(RichText::new(tr!("playlists.none_of_yours")).color(DIM));
                         }
                         Some(list) => {
                             for p in list {

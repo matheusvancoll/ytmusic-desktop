@@ -4,10 +4,12 @@
 
 use crate::auth::{Auth, ORIGIN};
 use crate::util;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::time::Duration;
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Track {
     pub video_id: String,
     pub title: String,
@@ -24,6 +26,70 @@ pub struct Playlist {
     pub subtitle: String,
     pub thumb: String,
 }
+
+/// Quem enxerga uma playlist criada na conta.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Privacy {
+    #[default]
+    Private,
+    Unlisted,
+    Public,
+}
+
+impl Privacy {
+    fn api(self) -> &'static str {
+        match self {
+            Privacy::Private => "PRIVATE",
+            Privacy::Unlisted => "UNLISTED",
+            Privacy::Public => "PUBLIC",
+        }
+    }
+}
+
+/// Item de uma prateleira da pagina inicial.
+#[derive(Clone, Debug)]
+pub enum HomeItem {
+    Song(Track),
+    /// Playlist, album ou mix (qualquer coisa que abre com `browse`).
+    Playlist(Playlist),
+}
+
+/// Prateleira horizontal da pagina inicial ("Ouvir de novo", "Mixes"...).
+#[derive(Clone, Debug, Default)]
+pub struct Shelf {
+    /// Linha pequena acima do titulo (o nome da conta, na home logada). Pode ser vazia.
+    pub strapline: String,
+    pub title: String,
+    pub items: Vec<HomeItem>,
+}
+
+/// Temas usados para sortear as sugestoes de quem ainda nao conectou a conta.
+const DISCOVER_SEEDS: [&str; 24] = [
+    "Pop hits",
+    "Sertanejo",
+    "Funk brasileiro",
+    "MPB clássicos",
+    "Rock nacional",
+    "Pagode",
+    "Lofi hip hop",
+    "Música eletrônica",
+    "Hip hop",
+    "Reggae",
+    "Jazz",
+    "Bossa nova",
+    "Rock clássico",
+    "Indie",
+    "K-pop",
+    "Músicas para treinar",
+    "Músicas para relaxar",
+    "Músicas para estudar",
+    "Anos 80",
+    "Anos 90",
+    "Músicas românticas",
+    "Forró",
+    "Samba",
+    "Músicas para dirigir",
+];
 
 #[derive(Clone)]
 pub struct Client {
@@ -138,6 +204,99 @@ impl Client {
         Ok(parse_queue(&resp))
     }
 
+    /// Pagina inicial. Logado, e a home personalizada da conta; sem login, a home
+    /// generica do YouTube Music mais algumas prateleiras sorteadas por tema.
+    pub fn home_feed(&self) -> Result<Vec<Shelf>, String> {
+        let main = self.home();
+        let want_random = !self.is_logged_in() || main.as_ref().map_or(true, |m| m.is_empty());
+        let mut shelves = if want_random { self.discover(3) } else { Vec::new() };
+        match main {
+            Ok(m) => shelves.extend(m),
+            Err(e) if shelves.is_empty() => return Err(e),
+            Err(_) => {}
+        }
+        Ok(shelves)
+    }
+
+    fn home(&self) -> Result<Vec<Shelf>, String> {
+        let mut resp = self.post("browse", json!({ "browseId": "FEmusic_home" }))?;
+        let mut shelves = parse_home(&resp);
+        // A home logada vem em blocos: segue a continuacao algumas vezes.
+        for _ in 0..2 {
+            let Some(token) = continuation_token(&resp) else { break };
+            match self.post("browse", json!({ "continuation": token })) {
+                Ok(next) => {
+                    shelves.extend(parse_home(&next));
+                    resp = next;
+                }
+                Err(_) => break,
+            }
+        }
+        Ok(shelves)
+    }
+
+    /// `count` prateleiras de musicas, cada uma de um tema sorteado. Temas cuja busca
+    /// falha ou volta quase vazia ficam de fora.
+    pub fn discover(&self, count: usize) -> Vec<Shelf> {
+        let mut seeds = DISCOVER_SEEDS.to_vec();
+        util::shuffle_in_place(&mut seeds);
+        seeds.truncate(count);
+        std::thread::scope(|scope| {
+            let jobs: Vec<_> = seeds.iter().map(|&seed| scope.spawn(move || (seed, self.search(seed)))).collect();
+            jobs.into_iter()
+                .filter_map(|job| job.join().ok())
+                .filter_map(|(seed, found)| {
+                    let items: Vec<HomeItem> = found.ok()?.into_iter().take(15).map(HomeItem::Song).collect();
+                    (items.len() >= 4).then(|| Shelf { strapline: "SUGESTÕES PARA COMEÇAR".into(), title: seed.to_string(), items })
+                })
+                .collect()
+        })
+    }
+
+    /// Curtir (`true`) ou tirar a curtida (`false`). Curtir tambem poe a faixa na
+    /// playlist real "Músicas que você curtiu" da conta.
+    pub fn set_liked(&self, video_id: &str, liked: bool) -> Result<(), String> {
+        self.need_login()?;
+        let endpoint = if liked { "like/like" } else { "like/removelike" };
+        let resp = self.post(endpoint, json!({ "target": { "videoId": video_id } }))?;
+        check_edit(&resp)
+    }
+
+    /// Poe a faixa numa playlist da conta (`playlist_id` sem o prefixo `VL`).
+    pub fn add_to_playlist(&self, playlist_id: &str, video_id: &str) -> Result<(), String> {
+        self.need_login()?;
+        let resp = self.post(
+            "browse/edit_playlist",
+            json!({
+                "playlistId": playlist_id,
+                "actions": [{
+                    "action": "ACTION_ADD_VIDEO",
+                    "addedVideoId": video_id,
+                    "dedupeOption": "DEDUPE_OPTION_SKIP",
+                }],
+            }),
+        )?;
+        check_edit(&resp)
+    }
+
+    /// Cria uma playlist na conta, ja com `video_ids`. Devolve o id (`PL...`).
+    pub fn create_playlist(&self, title: &str, description: &str, privacy: Privacy, video_ids: &[String]) -> Result<String, String> {
+        self.need_login()?;
+        let resp = self.post(
+            "playlist/create",
+            json!({ "title": title, "description": description, "privacyStatus": privacy.api(), "videoIds": video_ids }),
+        )?;
+        check_edit(&resp)?;
+        resp.get("playlistId")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| "O YouTube Music não confirmou a criação da playlist.".to_string())
+    }
+
+    fn need_login(&self) -> Result<(), String> {
+        if self.is_logged_in() { Ok(()) } else { Err("Conecte sua conta do YouTube para fazer isso.".to_string()) }
+    }
+
     /// Nome da conta conectada, se a API devolver.
     pub fn account_name(&self) -> Option<String> {
         if self.auth.is_none() {
@@ -148,6 +307,18 @@ impl Client {
         find_all(&resp, "activeAccountHeaderRenderer", &mut found);
         let header = found.first()?;
         text_of(header.pointer("/accountName")?)
+    }
+}
+
+/// Respostas de escrita (curtir, editar playlist): erro explicito ou status que nao
+/// seja sucesso viram `Err`. Resposta sem nenhum dos dois campos conta como sucesso.
+fn check_edit(resp: &Value) -> Result<(), String> {
+    if let Some(msg) = resp.pointer("/error/message").and_then(Value::as_str) {
+        return Err(msg.to_string());
+    }
+    match resp.get("status").and_then(Value::as_str) {
+        Some(s) if !s.contains("SUCCEEDED") => Err(format!("O YouTube Music recusou a alteração ({s}).")),
+        _ => Ok(()),
     }
 }
 
@@ -366,6 +537,53 @@ pub fn parse_playlists(resp: &Value) -> Vec<Playlist> {
         .collect()
 }
 
+/// Prateleiras (carrosseis) de uma resposta da home.
+pub fn parse_home(resp: &Value) -> Vec<Shelf> {
+    let mut carousels = Vec::new();
+    find_all(resp, "musicCarouselShelfRenderer", &mut carousels);
+    carousels
+        .into_iter()
+        .filter_map(|c| {
+            let header = c.pointer("/header/musicCarouselShelfBasicHeaderRenderer");
+            let title = header.and_then(|h| h.get("title")).and_then(text_of).unwrap_or_default();
+            let strapline = header.and_then(|h| h.get("strapline")).and_then(text_of).unwrap_or_default();
+            let items: Vec<HomeItem> =
+                c.get("contents")?.as_array()?.iter().filter_map(parse_home_item).collect();
+            (!items.is_empty() && !title.is_empty()).then_some(Shelf { strapline, title, items })
+        })
+        .collect()
+}
+
+fn parse_home_item(v: &Value) -> Option<HomeItem> {
+    if let Some(r) = v.get("musicResponsiveListItemRenderer") {
+        return parse_list_item(r).map(HomeItem::Song);
+    }
+    let r = v.get("musicTwoRowItemRenderer")?;
+    let nav = r.get("navigationEndpoint")?;
+    let title = text_of(r.get("title")?)?;
+    let thumb = best_thumb(r.pointer("/thumbnailRenderer/musicThumbnailRenderer/thumbnail/thumbnails"));
+    let subtitle_runs = r.get("subtitle").map(runs).unwrap_or_default();
+    let subtitle = r.get("subtitle").and_then(text_of).unwrap_or_default();
+
+    // Musica ou clipe: toca direto.
+    if let Some(video_id) = nav.pointer("/watchEndpoint/videoId").and_then(Value::as_str) {
+        let (artists, album, duration_secs) = split_meta(&subtitle_runs);
+        return Some(HomeItem::Song(Track { video_id: video_id.to_string(), title, artists, album, duration_secs, thumb }));
+    }
+    // Mix / radio: abre como playlist.
+    if let Some(id) = nav.pointer("/watchPlaylistEndpoint/playlistId").and_then(Value::as_str) {
+        return Some(HomeItem::Playlist(Playlist { browse_id: format!("VL{id}"), title, subtitle, thumb }));
+    }
+    // Playlist ou album. Artistas e canais ficam de fora (nao ha pagina para eles).
+    let browse_id = nav.pointer("/browseEndpoint/browseId").and_then(Value::as_str)?;
+    let page = nav
+        .pointer("/browseEndpoint/browseEndpointContextSupportedConfigs/browseEndpointContextMusicConfig/pageType")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    matches!(page, "MUSIC_PAGE_TYPE_PLAYLIST" | "MUSIC_PAGE_TYPE_ALBUM")
+        .then(|| HomeItem::Playlist(Playlist { browse_id: browse_id.to_string(), title, subtitle, thumb }))
+}
+
 fn continuation_token(resp: &Value) -> Option<String> {
     let mut found = Vec::new();
     find_all(resp, "continuationCommand", &mut found);
@@ -457,6 +675,61 @@ mod tests {
         assert_eq!(q[0].duration_secs, 250);
     }
 
+    #[test]
+    fn parses_home_shelves() {
+        let resp = json!({"contents": {"x": [
+          {"musicCarouselShelfRenderer": {
+            "header": {"musicCarouselShelfBasicHeaderRenderer": {
+                "strapline": {"runs": [{"text": "FULANO"}]},
+                "title": {"runs": [{"text": "Ouvir de novo"}]}}},
+            "contents": [
+              {"musicTwoRowItemRenderer": {
+                "title": {"runs": [{"text": "Inner Light"}]},
+                "subtitle": {"runs": [{"text": "Música"}, {"text": " • "}, {"text": "Elderbrook"}]},
+                "navigationEndpoint": {"watchEndpoint": {"videoId": "abc12345678"}},
+                "thumbnailRenderer": {"musicThumbnailRenderer": {"thumbnail": {"thumbnails": [{"url": "https://a/t"}]}}}}},
+              {"musicTwoRowItemRenderer": {
+                "title": {"runs": [{"text": "Relax FM"}]},
+                "subtitle": {"runs": [{"text": "Ed Sheeran"}]},
+                "navigationEndpoint": {"browseEndpoint": {"browseId": "VLRDCLAKabc", "browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_PLAYLIST"}}}}}},
+              {"musicTwoRowItemRenderer": {
+                "title": {"runs": [{"text": "Replay Mix"}]},
+                "subtitle": {"runs": [{"text": "Mix"}]},
+                "navigationEndpoint": {"watchPlaylistEndpoint": {"playlistId": "RDTMAKxyz"}}}},
+              {"musicTwoRowItemRenderer": {
+                "title": {"runs": [{"text": "Kygo"}]},
+                "subtitle": {"runs": [{"text": "7 mi de inscritos"}]},
+                "navigationEndpoint": {"browseEndpoint": {"browseId": "UCabc", "browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_ARTIST"}}}}}}
+            ]}},
+          {"musicCarouselShelfRenderer": {"contents": []}}
+        ]}});
+        let shelves = parse_home(&resp);
+        assert_eq!(shelves.len(), 1, "prateleira vazia ou sem titulo nao entra");
+        let s = &shelves[0];
+        assert_eq!((s.strapline.as_str(), s.title.as_str()), ("FULANO", "Ouvir de novo"));
+        assert_eq!(s.items.len(), 3, "artista fica de fora");
+        match &s.items[0] {
+            HomeItem::Song(t) => assert_eq!((t.video_id.as_str(), t.title.as_str(), t.artists.as_str()), ("abc12345678", "Inner Light", "Elderbrook")),
+            other => panic!("esperava musica, veio {other:?}"),
+        }
+        match &s.items[1] {
+            HomeItem::Playlist(p) => assert_eq!(p.browse_id, "VLRDCLAKabc"),
+            other => panic!("esperava playlist, veio {other:?}"),
+        }
+        match &s.items[2] {
+            HomeItem::Playlist(p) => assert_eq!(p.browse_id, "VLRDTMAKxyz"),
+            other => panic!("esperava mix, veio {other:?}"),
+        }
+    }
+
+    #[test]
+    fn edit_responses() {
+        assert!(check_edit(&json!({"status": "STATUS_SUCCEEDED"})).is_ok());
+        assert!(check_edit(&json!({"responseContext": {}})).is_ok());
+        assert!(check_edit(&json!({"status": "STATUS_FAILED"})).is_err());
+        assert_eq!(check_edit(&json!({"error": {"message": "Sem permissão"}})), Err("Sem permissão".to_string()));
+    }
+
     /// Chama a API de verdade (sem login). Rode com `cargo test -- --ignored`.
     #[test]
     #[ignore]
@@ -469,5 +742,17 @@ mod tests {
         }
         let mix = c.mix(&tracks[0].video_id).expect("mix");
         assert!(!mix.is_empty(), "mix vazio");
+    }
+
+    /// Home e sugestoes sorteadas, sem login. Rode com `cargo test -- --ignored`.
+    #[test]
+    #[ignore]
+    fn live_home() {
+        let c = Client::new(None);
+        let shelves = c.home_feed().expect("home");
+        assert!(shelves.len() >= 3, "poucas prateleiras: {}", shelves.len());
+        for s in &shelves {
+            println!("{} | {} ({} itens)", s.strapline, s.title, s.items.len());
+        }
     }
 }
